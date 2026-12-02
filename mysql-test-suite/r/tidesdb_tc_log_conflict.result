@@ -1,0 +1,68 @@
+SELECT @@log_bin;
+@@log_bin
+0
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO t1 VALUES (1, 0);
+# Exactly the first committers' updates survive, and commits still work
+SELECT v FROM t1;
+v
+3200
+# Savepoints with the extra participant
+BEGIN;
+UPDATE t1 SET v = 1 WHERE id = 1;
+SAVEPOINT a;
+INSERT INTO t1 VALUES (2, 2);
+ROLLBACK TO SAVEPOINT a;
+RELEASE SAVEPOINT a;
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+# Savepoint set before the first write
+BEGIN;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+SAVEPOINT b;
+INSERT INTO t1 VALUES (3, 3);
+ROLLBACK TO SAVEPOINT b;
+INSERT INTO t1 VALUES (4, 4);
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+4	4
+# Mixed engines, and rollback
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=InnoDB;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+INSERT INTO t1 VALUES (5, 5);
+Warnings:
+Warning	6414	Combining the storage engines TidesDB and InnoDB is deprecated, but the statement or transaction updates both the TidesDB table test.t1 and the InnoDB table test.t2.
+COMMIT;
+BEGIN;
+INSERT INTO t2 VALUES (2);
+INSERT INTO t1 VALUES (6, 6);
+Warnings:
+Warning	6414	Combining the storage engines TidesDB and InnoDB is deprecated, but the statement or transaction updates both the TidesDB table test.t1 and the InnoDB table test.t2.
+ROLLBACK;
+SELECT id FROM t2;
+id
+1
+SELECT id FROM t1 ORDER BY id;
+id
+1
+4
+5
+# A locking read or a no-match UPDATE is not a write under read_only
+CREATE USER u1@localhost;
+GRANT SELECT, UPDATE ON test.* TO u1@localhost;
+BEGIN;
+SELECT id FROM t1 WHERE id = 1 FOR UPDATE;
+id
+1
+SET GLOBAL read_only = 1;
+COMMIT;
+SET GLOBAL read_only = 0;
+DROP USER u1@localhost;
+DROP TABLE t1, t2;

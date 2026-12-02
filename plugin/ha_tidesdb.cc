@@ -55,6 +55,7 @@ extern "C"
 
 #include "tidesdb_engine_context.h"  /* g_engine_ctx, tdb_get_engine/set_engine */
 #include "tidesdb_atomic_ddl.h"      /* register_tablespace (A-5 atomic-DDL) */
+#include "tidesdb_tc_vote.h"          /* prepare with the binlog off (#11) */
 #include "tidesdb_fts.h"             /* FTS subsystem (A-2 extraction) */
 #include "tidesdb_spatial.h"         /* Spatial subsystem (A-2 extraction) */
 #include "tidesdb_perf_ring.h"       /* v0.4.1 perf-instrumentation Task 2 */
@@ -2319,6 +2320,9 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
            acceptable since the client will retry the whole transaction
            anyway after a conflict/error. */
         trx->stmt_was_dirty = false;
+
+        /* Rows were written, so conflicts must be found in prepare. */
+        if (trx->dirty) tdb_tc_vote_mark_write(&trx->tc_vote);
         return 0;
     }
 
@@ -2544,6 +2548,7 @@ static int tidesdb_start_consistent_snapshot(handlerton *, THD *thd)
        knows TidesDB is participating in this BEGIN block. */
     trans_register_ha(thd, false, tidesdb_hton, 0);
     trans_register_ha(thd, true, tidesdb_hton, 0);
+    tdb_tc_vote_register(thd, &trx->tc_vote);
     return 0;
 }
 
@@ -9273,7 +9278,11 @@ int ha_tidesdb::external_lock(THD *thd, int lock_type)
         trans_register_ha(thd, false, ht, 0);
 
         /* We register at transaction level if inside BEGIN block */
-        if (!is_autocommit) trans_register_ha(thd, true, ht, 0);
+        if (!is_autocommit)
+        {
+            trans_register_ha(thd, true, ht, 0);
+            tdb_tc_vote_register(thd, &trx->tc_vote);
+        }
     }
     else
     {

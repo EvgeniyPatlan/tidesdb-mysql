@@ -33,6 +33,7 @@
 #include "sql/field.h"   /* Field, Field_blob, Field_varstring */
 #include "my_base.h"
 #include "thr_lock.h"
+#include "sql/transaction_info.h" /* Ha_trx_info */
 
 extern "C"
 {
@@ -576,6 +577,10 @@ struct tidesdb_trx_t
        Atomic access guarantees the reader sees a published pointer value and
        never a torn write. */
     std::atomic<struct tdb_row_lock_t *> waiting_on;
+
+    /* No-op second participant, see tidesdb_tc_vote.h. Zero-filled means
+       unregistered, which is what MY_ZEROFILL leaves. */
+    Ha_trx_info tc_vote;
 };
 
 /*
