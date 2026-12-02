@@ -113,5 +113,5 @@ COUNT(*)
 DELETE FROM docs WHERE id = 2;
 SELECT COUNT(*) FROM docs WHERE MATCH(body) AGAINST('dog');
 COUNT(*)
-1
+0
 DROP TABLE docs;

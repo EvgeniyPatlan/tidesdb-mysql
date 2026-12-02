@@ -4686,8 +4686,9 @@ void ha_tidesdb::recover_counters()
                            AUTO_INCREMENT column. */
                         if (share->has_blobs || share->encrypted)
                         {
-                            std::string row_data((const char *)val, val_size);
-                            deserialize_row(table->record[1], row_data);
+                            /* record[1]'s BLOBs point into last_row2. */
+                            last_row2.assign((const char *)val, val_size);
+                            deserialize_row(table->record[1], last_row2);
                         }
                         else
                         {
@@ -5463,9 +5464,32 @@ void ha_tidesdb::deserialize_row(uchar *buf, const uchar *data, size_t len)
             from += fce.pack_length;
             continue;
         }
-        /* Field_blob::unpack uses set_ptr() which writes through field->field_ptr()
-           (always pointing into record[0]).  When buf != record[0], we must
-           shift the field pointer so set_ptr writes into the correct record. */
+        /* BLOB, TEXT, JSON and GEOMETRY: point the field at the value in the
+           source buffer, which the caller keeps alive (last_row for record[0],
+           last_row2 for record[1]). MySQL's Field_blob::unpack copies the value
+           into the field's own buffer instead (MariaDB's points into the
+           source). That buffer is shared by every record: UPDATE copies
+           record[0] to record[1], stores the new value into the same buffer,
+           and the old row's BLOB is left pointing at freed memory, which
+           compare_records and update_row then read. AddressSanitizer reports
+           it on any UPDATE of a BLOB or JSON column. InnoDB points into its
+           own memory too. */
+        if (f->is_flag_set(BLOB_FLAG))
+        {
+            Field_blob *blob = down_cast<Field_blob *>(f);
+            const uint lb = blob->pack_length_no_ptr();
+            if ((size_t)(from_end - from) < lb) break;
+            const uint32 blen = blob->get_length(from, lb);
+            if ((size_t)(from_end - from) - lb < blen) break;
+            blob->move_field_offset(ptrdiff);
+            blob->set_ptr(blen, from + lb);
+            blob->move_field_offset(-ptrdiff);
+            from += lb + blen;
+            continue;
+        }
+        /* Field::unpack writes through field->field_ptr() (always pointing into
+           record[0]).  When buf != record[0], we must shift the field pointer
+           so it writes into the correct record. */
         f->move_field_offset(ptrdiff);
         const uchar *next = f->unpack(to, from, 0u);  /* MySQL: 0 = use field's own packlength */
         f->move_field_offset(-ptrdiff);
@@ -5474,26 +5498,29 @@ void ha_tidesdb::deserialize_row(uchar *buf, const uchar *data, size_t len)
     }
 }
 
-void ha_tidesdb::deserialize_row(uchar *buf, const std::string &row)
+/* row is the backing buffer the decoded BLOB fields will point into (last_row
+   for record[0], last_row2 for record[1]); it must outlive the record. An
+   encrypted row is decrypted in place, so the BLOBs point into the same
+   buffer. It used to go to last_row whatever the record, so a record[1]
+   fetch left record[1]'s BLOBs in the buffer the next record[0] fetch
+   overwrites. */
+void ha_tidesdb::deserialize_row(uchar *buf, std::string &row)
 {
-    const std::string *plain = &row;
-    std::string decrypted;
-
     if (share->encrypted)
     {
-        decrypted = tidesdb_decrypt_row(row.data(), row.size(), share->encryption_key_id,
-                                        share->encryption_key_version);
+        std::string decrypted = tidesdb_decrypt_row(row.data(), row.size(),
+                                                    share->encryption_key_id,
+                                                    share->encryption_key_version);
         if (decrypted.empty())
         {
             /* Decryption failed! we zero record to avoid returning garbage */
             memset(buf, 0, table->s->reclength);
             return;
         }
-        last_row = std::move(decrypted);
-        plain = &last_row;
+        row = std::move(decrypted);
     }
 
-    deserialize_row(buf, (const uchar *)plain->data(), plain->size());
+    deserialize_row(buf, (const uchar *)row.data(), row.size());
 }
 
 /* ******************** fetch_row_by_pk ******************** */
