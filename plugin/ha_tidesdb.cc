@@ -2507,6 +2507,10 @@ static int tidesdb_close_connection(handlerton *, THD *thd)
            applies it at the next start. */
         (void)tdb_trx_park_prepared(thd, trx);
         row_locks_release_all(trx);
+        /* Every statement unlinks its handlers when it ends; make sure none
+           can reach this trx after it is freed (handlers outlive it in the
+           table cache). */
+        ha_tidesdb::stmt_forget_all(trx);
         if (trx->txn)
         {
             tidesdb_txn_rollback(trx->txn);
@@ -4988,6 +4992,7 @@ int ha_tidesdb::close(void)
 {
     DBUG_ENTER("ha_tidesdb::close");
     TDB_PERF_SCOPE(close);
+    stmt_unlink();
     if (scan_iter)
     {
         tidesdb_iter_free(scan_iter);
@@ -6071,6 +6076,7 @@ int ha_tidesdb::reset_auto_increment(ulonglong value)
 int ha_tidesdb::rnd_init(bool scan)
 {
     DBUG_ENTER("ha_tidesdb::rnd_init");
+    scan_hold_once_ = false;
 
     current_pk_len_ = 0;
     scan_dir_ = DIR_NONE;
@@ -6137,7 +6143,7 @@ int ha_tidesdb::rnd_next(uchar *buf)
     /* We advance past the last-read entry.  on the first call after rnd_init
      * the iterator is already positioned at the first data key by the seek
      * in rnd_init, so we skip the advance (scan_dir_ == DIR_NONE). */
-    if (scan_dir_ != DIR_NONE) tdb_iter_next_r(scan_iter);
+    if (scan_dir_ != DIR_NONE || scan_hold_once_) scan_step_next();
 
     int ret = iter_read_current(buf);
     if (ret == 0) scan_dir_ = DIR_FORWARD;
@@ -6175,6 +6181,7 @@ int ha_tidesdb::rnd_pos(uchar *buf, uchar *pos)
 int ha_tidesdb::index_init(uint idx, bool sorted)
 {
     DBUG_ENTER("ha_tidesdb::index_init");
+    scan_hold_once_ = false;
     active_index = idx;
     idx_pk_exact_done_ = false;
     scan_dir_ = DIR_NONE;
@@ -6307,6 +6314,7 @@ int ha_tidesdb::index_read_map(uchar *buf, const uchar *key, key_part_map keypar
                                enum ha_rkey_function find_flag)
 {
     DBUG_ENTER("ha_tidesdb::index_read_map");
+    scan_hold_once_ = false;
     TDB_PERF_SCOPE(index_read_map);
 
     /* key_copy_to_comparable uses key_restore + make_comparable_key,
@@ -6637,7 +6645,7 @@ int ha_tidesdb::index_next(uchar *buf)
     {
         int irc = ensure_scan_iter();
         if (irc) DBUG_RETURN(irc);
-        if (scan_dir_ != DIR_NONE) tdb_iter_next_r(scan_iter);
+        if (scan_dir_ != DIR_NONE || scan_hold_once_) scan_step_next();
         DBUG_RETURN(spatial_scan_next(buf));
     }
 
@@ -6660,7 +6668,7 @@ int ha_tidesdb::index_next(uchar *buf)
          * with no pre-advance).  On the first call after index_first
          * sets DIR_NONE, the iterator is already at the correct position
          * so we must not advance. */
-        if (scan_dir_ != DIR_NONE) tdb_iter_next_r(scan_iter);
+        if (scan_dir_ != DIR_NONE || scan_hold_once_) scan_step_next();
     }
 
     if (is_pk_)
@@ -6733,7 +6741,7 @@ int ha_tidesdb::index_prev(uchar *buf)
     }
 
     /* We advance backward past the last-read entry */
-    tdb_iter_prev_r(scan_iter);
+    scan_step_prev();
 
     if (is_pk_)
     {
@@ -6791,6 +6799,7 @@ int ha_tidesdb::index_prev(uchar *buf)
 int ha_tidesdb::index_first(uchar *buf)
 {
     DBUG_ENTER("ha_tidesdb::index_first");
+    scan_hold_once_ = false;
 
     idx_pk_exact_done_ = false;
     int irc = ensure_scan_iter();
@@ -6816,6 +6825,7 @@ int ha_tidesdb::index_first(uchar *buf)
 int ha_tidesdb::index_last(uchar *buf)
 {
     DBUG_ENTER("ha_tidesdb::index_last");
+    scan_hold_once_ = false;
 
     idx_pk_exact_done_ = false;
     int irc = ensure_scan_iter();
@@ -6867,7 +6877,7 @@ int ha_tidesdb::index_next_same(uchar *buf, const uchar *key, uint keylen)
     if (spatial_scan_active_)
     {
         if (!scan_iter) DBUG_RETURN(HA_ERR_END_OF_FILE);
-        tdb_iter_next_r(scan_iter);
+        scan_step_next();
         DBUG_RETURN(spatial_scan_next(buf));
     }
 
@@ -6885,7 +6895,7 @@ int ha_tidesdb::index_next_same(uchar *buf, const uchar *key, uint keylen)
         if (!scan_iter) DBUG_RETURN(HA_ERR_END_OF_FILE);
 
         /* We advance past the last-read entry */
-        tdb_iter_next_r(scan_iter);
+        scan_step_next();
         if (!tidesdb_iter_valid(scan_iter)) DBUG_RETURN(HA_ERR_END_OF_FILE);
 
         uint8_t *ik = NULL;
@@ -6906,7 +6916,7 @@ int ha_tidesdb::index_next_same(uchar *buf, const uchar *key, uint keylen)
 
     /* Secondary index -- we advance past the last-read entry, then ICP loop */
     if (!scan_iter) DBUG_RETURN(HA_ERR_END_OF_FILE);
-    tdb_iter_next_r(scan_iter);
+    scan_step_next();
 
     uint idx_col_len = share->idx_comp_key_len[active_index];
     for (;;)
@@ -7681,6 +7691,17 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
        So: no retry, and report what actually failed. Retrying a commit is
        the SQL layer's job now, by re-running the statement -- the batch it
        would need is no longer ours to resend. */
+    /* The reset below ends every iterator open on this transaction -- not
+       only this handler's, but those of every other handler in the
+       statement, such as the source table an ALTER TABLE ... COPY or an
+       INSERT ... SELECT is reading. TidesDB 10.0 left them pointing into the
+       reset state; 10.1 and later detach them, so they read as exhausted.
+       Either way the scan ended early and the statement reported success
+       with rows missing (a DELETE of more than one batch stopped after the
+       first). So each handler records where its scan is and lets go of its
+       iterator first, and resumes from there on the new transaction. */
+    for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_) h->scan_save_position();
+
     const int crc = tidesdb_txn_commit(trx->txn);
     if (crc != TDB_SUCCESS)
     {
@@ -7707,12 +7728,91 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
         trx->txn = NULL;
         int rc =
             tidesdb_txn_begin_with_isolation(tdb_get_engine(), TDB_ISOLATION_READ_COMMITTED, &trx->txn);
-        if (rc != TDB_SUCCESS) return tdb_rc_to_ha(rc, "bulk_commit txn_begin");
+        if (rc != TDB_SUCCESS)
+        {
+            /* No transaction to resume on; clear what pointed at the freed
+               one. The statement fails. */
+            for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)
+                h->stmt_txn = h->scan_txn = NULL;
+            return tdb_rc_to_ha(rc, "bulk_commit txn_begin");
+        }
     }
 
     stmt_txn = trx->txn;
     trx->txn_generation++;
 
+    for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_) h->scan_restore_position(trx);
+    return 0;
+}
+
+/* ******************** Scans across a bulk mid-statement commit ******************** */
+
+void ha_tidesdb::stmt_link(tidesdb_trx_t *trx)
+{
+    if (stmt_trx_ == trx) return;
+    stmt_unlink();
+    stmt_trx_ = trx;
+    stmt_next_ = trx->stmt_handlers;
+    trx->stmt_handlers = this;
+}
+
+void ha_tidesdb::stmt_unlink()
+{
+    if (!stmt_trx_) return;
+    for (ha_tidesdb **pp = &stmt_trx_->stmt_handlers; *pp; pp = &(*pp)->stmt_next_)
+    {
+        if (*pp == this)
+        {
+            *pp = stmt_next_;
+            break;
+        }
+    }
+    stmt_trx_ = NULL;
+    stmt_next_ = NULL;
+}
+
+void ha_tidesdb::stmt_forget_all(tidesdb_trx_t *trx)
+{
+    ha_tidesdb *h = trx->stmt_handlers;
+    trx->stmt_handlers = NULL;
+    while (h)
+    {
+        ha_tidesdb *next = h->stmt_next_;
+        h->stmt_trx_ = NULL;
+        h->stmt_next_ = NULL;
+        h = next;
+    }
+}
+
+/* Record the key the scan iterator is on, then free it (and the dup-check
+   iterators, which read the same transaction). Called before the
+   transaction is committed and reset. */
+void ha_tidesdb::scan_save_position()
+{
+    scan_saved_ = SCAN_SAVED_NONE;
+    scan_saved_key_.clear();
+    scan_saved_cf_ = NULL;
+    /* Only a scan in progress has a position worth keeping. A handler that
+       merely holds a cached iterator from an earlier scan, or that answered
+       an exact primary-key read without one (idx_pk_exact_done_, which seeks
+       afresh on its next step), just drops it; its next scan opens a new
+       one. idx_pk_exact_done_ is only meaningful in an index scan; a table
+       scan does not clear it. */
+    const bool scanning = inited == RND || (inited == INDEX && !idx_pk_exact_done_);
+    if (scan_iter && scanning)
+    {
+        scan_saved_cf_ = scan_iter_cf_;
+        uint8_t *k = NULL;
+        TdbFreeGuard k_guard(&k);
+        size_t ks = 0;
+        if (tidesdb_iter_valid(scan_iter) && tidesdb_iter_key(scan_iter, &k, &ks) == TDB_SUCCESS)
+        {
+            scan_saved_key_.assign((const char *)k, ks);
+            scan_saved_ = SCAN_SAVED_AT_KEY;
+        }
+        else
+            scan_saved_ = SCAN_SAVED_EXHAUSTED;
+    }
     if (scan_iter)
     {
         tidesdb_iter_free(scan_iter);
@@ -7721,8 +7821,90 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
         scan_iter_txn_ = NULL;
     }
     free_dup_iter_cache();
-    scan_txn = trx->txn;
-    return 0;
+}
+
+/* Reopen the scan on the new transaction where scan_save_position left it.
+   If the saved entry still exists the iterator lands on it and the next
+   step moves past it as usual. If it is gone -- a DELETE scan removes the
+   very rows it walks -- the iterator lands on the next entry in scan order,
+   which has not been returned yet, so the next step is told to hold. */
+void ha_tidesdb::scan_restore_position(tidesdb_trx_t *trx)
+{
+    /* Handlers that read this statement follow the connection's transaction;
+       the reset normally keeps the same handle, but the fallback path in
+       maybe_bulk_commit replaces it. */
+    if (stmt_txn) stmt_txn = trx->txn;
+    if (scan_txn) scan_txn = trx->txn;
+
+    const scan_saved_t saved = scan_saved_;
+    scan_saved_ = SCAN_SAVED_NONE;
+    scan_hold_once_ = false;
+    if (saved == SCAN_SAVED_NONE || !scan_saved_cf_) return;
+
+    if (tdb_iter_new_r(trx->txn, scan_saved_cf_, &scan_iter) != TDB_SUCCESS)
+    {
+        /* The next read reports end of scan. Say so, since that drops rows. */
+        sql_print_error("[TIDESDB] could not reopen a scan after a bulk commit; the statement "
+                        "may stop early");
+        scan_iter = NULL;
+        return;
+    }
+    scan_iter_cf_ = scan_saved_cf_;
+    scan_iter_txn_ = trx->txn;
+    scan_iter_txn_gen_ = trx->txn_generation;
+
+    if (saved == SCAN_SAVED_EXHAUSTED)
+    {
+        /* Keep it exhausted: park beyond the end it ran off. */
+        if (scan_dir_ == DIR_BACKWARD)
+        {
+            tidesdb_iter_seek_to_first(scan_iter);
+            if (tidesdb_iter_valid(scan_iter)) tdb_iter_prev_r(scan_iter);
+        }
+        else
+        {
+            tidesdb_iter_seek_to_last(scan_iter);
+            if (tidesdb_iter_valid(scan_iter)) tdb_iter_next_r(scan_iter);
+        }
+        return;
+    }
+
+    const uint8_t *key = (const uint8_t *)scan_saved_key_.data();
+    const size_t key_len = scan_saved_key_.size();
+    if (scan_dir_ == DIR_BACKWARD)
+        tdb_iter_seek_for_prev_r(scan_iter, key, key_len);
+    else
+        tdb_iter_seek_r(scan_iter, key, key_len);
+
+    bool at_saved = false;
+    if (tidesdb_iter_valid(scan_iter))
+    {
+        uint8_t *k = NULL;
+        TdbFreeGuard k_guard(&k);
+        size_t ks = 0;
+        at_saved = tidesdb_iter_key(scan_iter, &k, &ks) == TDB_SUCCESS && ks == key_len &&
+                   memcmp(k, key, key_len) == 0;
+    }
+    scan_hold_once_ = !at_saved;
+    scan_hold_backward_ = scan_dir_ == DIR_BACKWARD;
+}
+
+/* A hold only applies to a step in the direction the scan was going. If the
+   scan turns around instead, the saved entry is gone and the iterator sits on
+   its neighbour on the far side, so an ordinary step in the new direction
+   lands on the neighbour on this side -- the right entry either way. */
+void ha_tidesdb::scan_step_next()
+{
+    const bool hold = scan_hold_once_ && !scan_hold_backward_;
+    scan_hold_once_ = false;
+    if (!hold) tdb_iter_next_r(scan_iter);
+}
+
+void ha_tidesdb::scan_step_prev()
+{
+    const bool hold = scan_hold_once_ && scan_hold_backward_;
+    scan_hold_once_ = false;
+    if (!hold) tdb_iter_prev_r(scan_iter);
 }
 
 void ha_tidesdb::start_bulk_insert(ha_rows rows)
@@ -9390,6 +9572,7 @@ int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
        hash lookup on every row operation. */
     cached_thd_ = thd;
     cached_trx_ = trx;
+    stmt_link(trx);
 
     /* We register at statement level (its always needed per statement) */
     trans_register_ha(thd, false, ht, 0);
@@ -9458,6 +9641,7 @@ void ha_tidesdb::end_statement(THD *thd)
     cached_time_valid_ = false;
     cached_thdvars_valid_ = false;
 
+    stmt_unlink();
     stmt_txn = NULL;
     stmt_txn_dirty = false;
     stmt_has_write_lock_ = false;
