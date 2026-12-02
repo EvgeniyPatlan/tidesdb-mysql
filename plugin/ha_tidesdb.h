@@ -846,7 +846,7 @@ class ha_tidesdb : public handler
     TidesDB_share *get_share();
     const std::string &serialize_row(const uchar *buf);
     void deserialize_row(uchar *buf, const uchar *data, size_t len);
-    void deserialize_row(uchar *buf, const std::string &row);
+    void deserialize_row(uchar *buf, std::string &row); /* row: backing buffer, see .cc */
 
     /* Build memcmp-comparable key bytes into out[]; returns byte count */
     uint make_comparable_key(KEY *key_info, const uchar *record, uint num_parts, uchar *out);

@@ -431,8 +431,9 @@ bool ha_tidesdb::inplace_alter_table(
            move_field_offset) to read from this buffer. */
         if (share->has_blobs || share->encrypted)
         {
-            std::string row_data((const char *)val_data, val_size);
-            deserialize_row(table->record[0], row_data);
+            /* record[0]'s BLOBs point into last_row; it outlives this row. */
+            last_row.assign((const char *)val_data, val_size);
+            deserialize_row(table->record[0], last_row);
         }
         else
         {
