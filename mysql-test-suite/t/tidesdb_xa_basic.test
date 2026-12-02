@@ -1,0 +1,117 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# User XA transactions on a TidesDB table.
+#
+# With xa_detach_on_prepare=ON (the default) XA PREPARE detaches the
+# transaction from the session and XA COMMIT / XA ROLLBACK resolve it by XID.
+# The plugin had no replace_native_transaction_in_thd hook, so the prepared
+# handle stayed on the session: XA COMMIT reported success without committing,
+# and the session's next statement failed with an internal error.
+#
+# XA PREPARE warns that TidesDB has no set_prepared_in_tc hook (how often
+# depends on whether the binlog is on); the warnings are hidden.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+
+--echo # two-phase commit, then more work on the same session
+XA START 'x1';
+INSERT INTO t1 VALUES (1, 1);
+XA END 'x1';
+--disable_warnings
+XA PREPARE 'x1';
+--enable_warnings
+XA COMMIT 'x1';
+
+--echo # one-phase commit
+XA START 'x2';
+INSERT INTO t1 VALUES (2, 2);
+XA END 'x2';
+XA COMMIT 'x2' ONE PHASE;
+
+--echo # rollback before prepare
+XA START 'x3';
+INSERT INTO t1 VALUES (3, 3);
+XA END 'x3';
+XA ROLLBACK 'x3';
+
+--echo # rollback after prepare
+XA START 'x4';
+INSERT INTO t1 VALUES (4, 4);
+XA END 'x4';
+--disable_warnings
+XA PREPARE 'x4';
+--enable_warnings
+XA ROLLBACK 'x4';
+
+--echo # read-only XA transaction
+XA START 'x5';
+SELECT COUNT(*) FROM t1;
+XA END 'x5';
+--disable_warnings
+XA PREPARE 'x5';
+--enable_warnings
+XA COMMIT 'x5';
+
+SELECT * FROM t1 ORDER BY id;
+
+--echo # prepared on one session, decided on another
+--connect (c1,localhost,root,,)
+XA START 'x6';
+INSERT INTO t1 VALUES (6, 6);
+XA END 'x6';
+--disable_warnings
+XA PREPARE 'x6';
+--enable_warnings
+XA START 'x7';
+INSERT INTO t1 VALUES (7, 7);
+XA END 'x7';
+--disable_warnings
+XA PREPARE 'x7';
+--enable_warnings
+--echo # the detached session keeps working
+INSERT INTO t1 VALUES (8, 8);
+--connection default
+--sorted_result
+XA RECOVER;
+--echo # not visible until committed
+SELECT * FROM t1 WHERE id >= 6 ORDER BY id;
+XA COMMIT 'x6';
+XA ROLLBACK 'x7';
+SELECT * FROM t1 WHERE id >= 6 ORDER BY id;
+--disconnect c1
+--connection default
+
+--echo # xa_detach_on_prepare=OFF: the session disconnects with x9 prepared
+--connect (c2,localhost,root,,)
+SET SESSION xa_detach_on_prepare = OFF;
+XA START 'x9';
+INSERT INTO t1 VALUES (9, 9);
+XA END 'x9';
+--disable_warnings
+XA PREPARE 'x9';
+--enable_warnings
+--disconnect c2
+--connection default
+let $wait_condition = SELECT COUNT(*) = 0 FROM performance_schema.threads WHERE processlist_user = 'root' AND processlist_id <> CONNECTION_ID() AND type = 'FOREGROUND';
+--source include/wait_condition.inc
+SELECT * FROM t1 WHERE id = 9;
+XA COMMIT 'x9';
+SELECT * FROM t1 WHERE id = 9;
+
+--echo # a later ordinary transaction on the default session
+BEGIN;
+INSERT INTO t1 VALUES (10, 10);
+COMMIT;
+
+SELECT * FROM t1 ORDER BY id;
+--connect (c3,localhost,root,,)
+SELECT * FROM t1 ORDER BY id;
+--disconnect c3
+--connection default
+
+XA RECOVER;
+
+# Not covered: a transaction still prepared at shutdown is rolled back at the
+# next start. Keeping it needs set_prepared_in_tc / recover_prepared_in_tc,
+# which the plugin does not implement.
+DROP TABLE t1;

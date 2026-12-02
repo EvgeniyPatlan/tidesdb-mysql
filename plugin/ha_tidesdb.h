@@ -800,6 +800,8 @@ class ha_tidesdb : public handler
     /* private helpers
      */
     int ensure_stmt_txn(); /* lazy txn creation on first data access */
+    int begin_statement(THD *thd, bool write_lock); /* per-statement setup */
+    void end_statement(THD *thd);                    /* per-statement teardown */
     TidesDB_share *get_share();
     const std::string &serialize_row(const uchar *buf);
     void deserialize_row(uchar *buf, const uchar *data, size_t len);
@@ -1083,6 +1085,7 @@ class ha_tidesdb : public handler
         return 0;
     }
     int external_lock(THD *thd, int lock_type) override;
+    int start_stmt(THD *thd, thr_lock_type lock_type) override;
     THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to, enum thr_lock_type lock_type) override;
 
     /* Online DDL -- inplace ALTER family. MySQL's prepare/inplace/commit

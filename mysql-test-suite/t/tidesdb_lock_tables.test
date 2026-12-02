@@ -1,0 +1,56 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# Under LOCK TABLES the server calls start_stmt, not external_lock, for each
+# statement. Without start_stmt the handler kept the transaction it was given
+# at LOCK TABLES time, which that statement's commit had already finished, so
+# writes failed with an internal error (pk_dup_check: invalid arguments).
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=TIDESDB;
+INSERT INTO t1 VALUES (1, 1);
+
+--echo # autocommit: every statement commits on its own
+LOCK TABLES t1 WRITE;
+INSERT INTO t1 VALUES (2, 2);
+UPDATE t1 SET v = 20 WHERE id = 2;
+INSERT INTO t1 VALUES (3, 3);
+DELETE FROM t1 WHERE id = 3;
+--error ER_DUP_ENTRY
+INSERT INTO t1 VALUES (1, 9);
+SELECT * FROM t1 ORDER BY id;
+UNLOCK TABLES;
+SELECT * FROM t1 ORDER BY id;
+
+--echo # the writes are visible to another connection
+--connect (c1,localhost,root,,)
+SELECT * FROM t1 ORDER BY id;
+--connection default
+
+--echo # autocommit=0: COMMIT and ROLLBACK inside LOCK TABLES
+SET autocommit = 0;
+LOCK TABLES t1 WRITE, t2 WRITE;
+INSERT INTO t1 VALUES (10, 10);
+INSERT INTO t2 VALUES (10);
+COMMIT;
+INSERT INTO t1 VALUES (11, 11);
+ROLLBACK;
+INSERT INTO t1 VALUES (12, 12);
+COMMIT;
+UNLOCK TABLES;
+SET autocommit = 1;
+SELECT * FROM t1 WHERE id >= 10 ORDER BY id;
+SELECT * FROM t2;
+
+--connection c1
+SELECT * FROM t1 WHERE id >= 10 ORDER BY id;
+--disconnect c1
+--connection default
+
+--echo # READ lock: reads work, writes are refused by the server
+LOCK TABLES t1 READ;
+SELECT COUNT(*) FROM t1;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+INSERT INTO t1 VALUES (20, 20);
+UNLOCK TABLES;
+
+DROP TABLE t1, t2;

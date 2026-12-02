@@ -1,0 +1,95 @@
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+# two-phase commit, then more work on the same session
+XA START 'x1';
+INSERT INTO t1 VALUES (1, 1);
+XA END 'x1';
+XA PREPARE 'x1';
+XA COMMIT 'x1';
+# one-phase commit
+XA START 'x2';
+INSERT INTO t1 VALUES (2, 2);
+XA END 'x2';
+XA COMMIT 'x2' ONE PHASE;
+# rollback before prepare
+XA START 'x3';
+INSERT INTO t1 VALUES (3, 3);
+XA END 'x3';
+XA ROLLBACK 'x3';
+# rollback after prepare
+XA START 'x4';
+INSERT INTO t1 VALUES (4, 4);
+XA END 'x4';
+XA PREPARE 'x4';
+XA ROLLBACK 'x4';
+# read-only XA transaction
+XA START 'x5';
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+2
+XA END 'x5';
+XA PREPARE 'x5';
+XA COMMIT 'x5';
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+# prepared on one session, decided on another
+XA START 'x6';
+INSERT INTO t1 VALUES (6, 6);
+XA END 'x6';
+XA PREPARE 'x6';
+XA START 'x7';
+INSERT INTO t1 VALUES (7, 7);
+XA END 'x7';
+XA PREPARE 'x7';
+# the detached session keeps working
+INSERT INTO t1 VALUES (8, 8);
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	2	0	x6
+1	2	0	x7
+# not visible until committed
+SELECT * FROM t1 WHERE id >= 6 ORDER BY id;
+id	v
+8	8
+XA COMMIT 'x6';
+XA ROLLBACK 'x7';
+SELECT * FROM t1 WHERE id >= 6 ORDER BY id;
+id	v
+6	6
+8	8
+# xa_detach_on_prepare=OFF: the session disconnects with x9 prepared
+SET SESSION xa_detach_on_prepare = OFF;
+XA START 'x9';
+INSERT INTO t1 VALUES (9, 9);
+XA END 'x9';
+XA PREPARE 'x9';
+SELECT * FROM t1 WHERE id = 9;
+id	v
+XA COMMIT 'x9';
+SELECT * FROM t1 WHERE id = 9;
+id	v
+9	9
+# a later ordinary transaction on the default session
+BEGIN;
+INSERT INTO t1 VALUES (10, 10);
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+6	6
+8	8
+9	9
+10	10
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+6	6
+8	8
+9	9
+10	10
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+DROP TABLE t1;
