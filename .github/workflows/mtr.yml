@@ -1,0 +1,146 @@
+name: mtr
+
+# Run the plugin's MySQL test suite (mysql-test-suite/, suite "tidesdb") in
+# the three configurations that found the data-loss and memory bugs fixed in
+# PRs #14-#17, none of which the release gate covered:
+#
+#   * mtr (binlog on)   -- the suite as the release gate runs it; includes
+#                          tidesdb_bulk_scan_resume (scans across the 500-op
+#                          bulk commit batches).
+#   * mtr (binlog off)  -- --skip-log-bin: tc.log is the transaction
+#                          coordinator and DELETE without WHERE takes the
+#                          delete_all_rows path.
+#   * mtr-asan          -- Debug + AddressSanitizer build (docker/Dockerfile.mtr
+#                          with MTR_ASAN=1). Also runs the debug-only tests.
+#                          Fails on any AddressSanitizer or LeakSanitizer report
+#                          in the server logs. Leak checking is on for mysqld
+#                          only (--mysqld-env), not for the instrumented client
+#                          tools. mtr's own --sanitize is not used: it leaks ASAN
+#                          settings into the tests' shell commands (grep then
+#                          exits 42).
+#
+# Each job builds docker/Dockerfile.mtr from a cold checkout (a full MySQL
+# source build), so a run takes 1.5-3 hours. Logs are uploaded on failure.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'plugin/**'
+      - 'mysql-test-suite/**'
+      - 'docker/Dockerfile.mtr'
+      - 'docker/patches/**'
+      - '.github/workflows/mtr.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'plugin/**'
+      - 'mysql-test-suite/**'
+      - 'docker/Dockerfile.mtr'
+      - 'docker/patches/**'
+      - '.github/workflows/mtr.yml'
+  schedule:
+    - cron: '0 3 * * 0'   # weekly, Sunday 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mtr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mtr:
+    name: mtr (binlog ${{ matrix.binlog }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - binlog: 'on'
+            mysqld: ''
+          - binlog: 'off'
+            mysqld: '--mysqld=--skip-log-bin'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Build MTR image
+        run: DOCKER_BUILDKIT=0 docker build -f docker/Dockerfile.mtr -t tidesdb-mtr .
+
+      - name: Run suite
+        run: |
+          mkdir -p mtr-out
+          docker run --name mtr tidesdb-mtr bash -lc \
+            "cd /build/mysql-server/build/mysql-test && \
+             ./mtr --suite=tidesdb --force --max-test-fail=0 --parallel=4 ${{ matrix.mysqld }}" \
+            | tee mtr-out/mtr.log
+          grep -q 'All [0-9]* tests were successful' mtr-out/mtr.log
+
+      - name: Collect logs
+        if: failure()
+        run: docker cp mtr:/build/mysql-server/build/mysql-test/var mtr-out/var || true
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mtr-binlog-${{ matrix.binlog }}
+          path: |
+            mtr-out/mtr.log
+            mtr-out/var/**/*.err
+            mtr-out/var/**/*.reject
+            mtr-out/var/**/*.log
+
+  mtr-asan:
+    name: mtr-asan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Build Debug + ASAN MTR image
+        run: DOCKER_BUILDKIT=0 docker build -f docker/Dockerfile.mtr --build-arg MTR_ASAN=1 -t tidesdb-mtr-asan .
+
+      - name: Run suite
+        run: |
+          mkdir -p mtr-out
+          docker run --name mtr -e ASAN_OPTIONS=detect_leaks=0 tidesdb-mtr-asan bash -lc \
+            "cd /build/mysql-server/build/mysql-test && \
+             ./mtr --suite=tidesdb --force --max-test-fail=0 --parallel=4 \
+                   --testcase-timeout=60 --suite-timeout=600 \
+                   '--mysqld-env=ASAN_OPTIONS=detect_leaks=1'" \
+            | tee mtr-out/mtr.log
+          grep -q 'All [0-9]* tests were successful' mtr-out/mtr.log
+
+      - name: Check for sanitizer reports
+        if: always()
+        run: |
+          docker cp mtr:/build/mysql-server/build/mysql-test/var mtr-out/var || true
+          if grep -rlE --include='*.err' 'ERROR: (AddressSanitizer|LeakSanitizer)' mtr-out/var; then
+            grep -rhE --include='*.err' -A30 'ERROR: (AddressSanitizer|LeakSanitizer)' mtr-out/var | head -200
+            exit 1
+          fi
+          echo "no sanitizer reports"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mtr-asan
+          path: |
+            mtr-out/mtr.log
+            mtr-out/var/**/*.err
+            mtr-out/var/**/*.reject
+            mtr-out/var/**/*.log

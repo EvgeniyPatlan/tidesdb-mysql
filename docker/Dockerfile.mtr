@@ -62,9 +62,22 @@ RUN cd /build/tidesdb && \
         echo "[patches] no patches to apply"; \
     fi
 
+# MTR_ASAN=1 builds a Debug + AddressSanitizer flavor (engine, plugin and
+# server) for the CI job that hunts memory errors; it also runs the
+# debug-only tests. Declared after the clones so both flavors share them.
+# UBSAN is left out: GCC 14 cannot build the server's bundled abseil with it.
+ARG MTR_ASAN=0
+RUN if [ "$MTR_ASAN" = 1 ]; then \
+        dnf -y install --setopt=install_weak_deps=False gcc-toolset-14-libasan-devel && \
+        dnf clean all; \
+    fi
+
 RUN cd tidesdb && \
+    if [ "$MTR_ASAN" = 1 ]; then BT=Debug; CF="-fsanitize=address -fno-omit-frame-pointer"; \
+    else BT=Release; CF=""; fi && \
     cmake -S . -B build-static \
-          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_BUILD_TYPE="$BT" \
+          -DCMAKE_C_FLAGS="$CF" \
           -DBUILD_SHARED_LIBS=OFF \
           -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
           -DTIDESDB_BUILD_TESTS=OFF \
@@ -75,9 +88,11 @@ RUN cd tidesdb && \
 COPY plugin/ /build/mysql-server/storage/tidesdb/
 
 RUN cd mysql-server && \
+    if [ "$MTR_ASAN" = 1 ]; then BT=Debug; SAN="-DWITH_DEBUG=1 -DWITH_ASAN=1"; \
+    else BT=Release; SAN=""; fi && \
     TIDESDB_ROOT=/build/tidesdb-prefix \
-    cmake -S . -B build \
-          -DCMAKE_BUILD_TYPE=Release \
+    cmake -S . -B build $SAN \
+          -DCMAKE_BUILD_TYPE="$BT" \
           -DDOWNLOAD_BOOST=1 \
           -DWITH_BOOST=/build/boost \
           -DWITH_UNIT_TESTS=OFF \
