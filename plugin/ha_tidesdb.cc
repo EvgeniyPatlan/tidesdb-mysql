@@ -2488,6 +2488,8 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
     return 0;
 }
 
+static bool tdb_trx_park_prepared(THD *thd, tidesdb_trx_t *trx); /* XA, defined below */
+
 #if MYSQL_VERSION_ID >= 110800
 static int tidesdb_close_connection(THD *thd)
 #else
@@ -2497,6 +2499,13 @@ static int tidesdb_close_connection(handlerton *, THD *thd)
     tidesdb_trx_t *trx = (tidesdb_trx_t *)thd_get_ha_data(thd, tidesdb_hton);
     if (trx)
     {
+        /* A transaction left prepared by a closing session outlives it, so
+           the handle must stay decidable rather than be rolled back here. For
+           user XA the server keeps the XID for XA COMMIT / XA ROLLBACK from
+           another session. The other way to get here is an internal 2PC whose
+           commit_prepared failed; the binlog has the decision, and recovery
+           applies it at the next start. */
+        (void)tdb_trx_park_prepared(thd, trx);
         row_locks_release_all(trx);
         if (trx->txn)
         {
@@ -2708,6 +2717,88 @@ static xa_status_code tidesdb_resolve_by_xid(XID *xid, int (*fn)(tidesdb_txn_t *
     }
     /* Not ours. The server asks every engine about every XID it recovered. */
     return XAER_NOTA;
+}
+
+/* Move a prepared transaction off its session and onto the in-doubt list,
+   under the session's XID. That list is where commit_by_xid / rollback_by_xid
+   look, so XA COMMIT / XA ROLLBACK from any session can then decide it.
+   Returns false (and changes nothing) unless the session holds a prepared
+   transaction. */
+static bool tdb_trx_park_prepared(THD *thd, tidesdb_trx_t *trx)
+{
+    if (!trx || !trx->txn) return false;
+    tidesdb_txn_state_t st = TDB_TXN_STATE_ACTIVE;
+    if (!tdb_trx_txn_state(trx, &st) || st != TDB_TXN_STATE_PREPARED) return false;
+
+    MYSQL_XID mxid;
+    memset(&mxid, 0, sizeof(mxid));
+    thd_get_xid(thd, &mxid);
+    unsigned char buf[TDB_XID_MAX_SERIALIZED];
+    const size_t n = tdb_xid_serialize(mxid.formatID, mxid.gtrid_length, mxid.bqual_length,
+                                       mxid.data, buf, sizeof(buf));
+    if (n == 0)
+    {
+        /* Prepare refuses an XID it cannot encode, so this is not expected.
+           The prepared record is durable either way and comes back as in
+           doubt at the next start. */
+        sql_print_error("[TIDESDB] XA detach: XID is not encodable; transaction stays in doubt "
+                        "until restart");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        g_indoubt.push_back({std::string((const char *)buf, n), trx->txn});
+    }
+    trx->txn = NULL; /* owned by the in-doubt list now; next use begins anew */
+    trx->txn_generation++;
+    trx->dirty = false;
+    trx->stmt_savepoint_active = false;
+    row_locks_release_all(trx);
+    return true;
+}
+
+/* XA PREPARE with xa_detach_on_prepare=ON (the default) detaches the
+   transaction from the session, and XA COMMIT or XA ROLLBACK then reaches us
+   through commit_by_xid / rollback_by_xid, possibly from another session. The
+   server tells us through this hook, called with (nullptr, nullptr). A
+   disconnect with an XA transaction prepared does not call it; see
+   tidesdb_close_connection.
+
+   Without it the prepared handle stayed on the session: commit_by_xid did not
+   know the XID, so XA COMMIT reported success without committing, and the
+   session's next statement ran on a prepared handle and failed.
+
+   The other form (save the session's handle into *ptr_trx_arg, install
+   new_trx_arg) is used by the replication applier to set a transaction aside
+   around XA statements, and to put it back afterwards. It was a no-op before
+   this hook existed, and stays one: the session keeps its handle. What is
+   saved is a sentinel, never null, because putting back a saved null would
+   arrive as (nullptr, nullptr) and be taken for a detach, which would roll
+   back or park the applier's live transaction. */
+static char tdb_trx_set_aside_sentinel;
+
+static void tidesdb_replace_native_trx(THD *thd, void *new_trx_arg, void **ptr_trx_arg)
+{
+    if (ptr_trx_arg)
+    {
+        *ptr_trx_arg = &tdb_trx_set_aside_sentinel;
+        return;
+    }
+    if (new_trx_arg) return; /* putting back the sentinel saved above */
+
+    tidesdb_trx_t *trx = (tidesdb_trx_t *)thd_get_ha_data(thd, tidesdb_hton);
+    if (!trx || !trx->txn) return;
+    if (tdb_trx_park_prepared(thd, trx)) return;
+
+    /* Nothing was prepared (the transaction wrote no rows), so there is
+       nothing to decide later. Finish it here and let the next statement
+       start a fresh snapshot. */
+    tidesdb_txn_rollback(trx->txn);
+    trx->needs_reset = true;
+    trx->txn_generation++;
+    trx->dirty = false;
+    trx->stmt_savepoint_active = false;
+    row_locks_release_all(trx);
 }
 
 static xa_status_code tidesdb_commit_by_xid(handlerton *, XID *xid)
@@ -3387,6 +3478,7 @@ static int tidesdb_init_func(void *p)
     tidesdb_hton->recover = tidesdb_xa_recover;
     tidesdb_hton->commit_by_xid = tidesdb_commit_by_xid;
     tidesdb_hton->rollback_by_xid = tidesdb_rollback_by_xid;
+    tidesdb_hton->replace_native_transaction_in_thd = tidesdb_replace_native_trx;
     tidesdb_hton->close_connection = tidesdb_close_connection;
 
     tidesdb_hton->savepoint_set = tidesdb_savepoint_set;
