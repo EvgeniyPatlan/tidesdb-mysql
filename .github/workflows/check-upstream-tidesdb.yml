@@ -58,10 +58,12 @@ jobs:
           set -euo pipefail
           OLD='${{ steps.vers.outputs.current }}'
           NEW='${{ steps.vers.outputs.upstream }}'
-          PATCH=$(gh api "repos/tidesdb/tidesdb/compare/$OLD...$NEW" \
-              --jq '.files[] | select(.filename=="src/tidesdb.h") | .patch' 2>/dev/null || true)
-          RISKY=$(printf '%s\n' "$PATCH" | grep -E '^\+#define[[:space:]]+TDB_ERR_|^\+[[:space:]]*TDB_[A-Z0-9_]+[[:space:]]*=' || true)
-          if [ -n "$RISKY" ]; then
+          # Fails the job (exit 2) if the header cannot be read at either tag,
+          # rather than reporting a check that never ran as a pass.
+          RC=0
+          RISKY=$(scripts/tidesdb-header-diff.sh "$OLD" "$NEW") || RC=$?
+          [ "$RC" -le 1 ] || exit "$RC"
+          if [ "$RC" -eq 1 ]; then
             {
               echo 'risky<<EOF'
               echo "$RISKY"
@@ -91,7 +93,7 @@ jobs:
 
           - **current bundled:** $CURRENT
           - **upstream latest:** $UPSTREAM
-          - **header-diff check:** PASS (no new \`TDB_ERR_*\` or enum values in \`tidesdb.h\`)
+          - **header-diff check:** PASS (no new \`TDB_ERR_*\` or enum values in the public header (\`include/db.h\`))
 
           Upstream release notes: https://github.com/tidesdb/tidesdb/releases/tag/$UPSTREAM
 
@@ -125,13 +127,13 @@ jobs:
             exit 0
           fi
           BODY=$(cat <<EOF
-          New upstream TidesDB release detected, **but it adds new public enums or error codes** to \`tidesdb.h\`. The release script will refuse to run until the plugin is updated by hand.
+          New upstream TidesDB release detected, **but it adds new public enums or error codes** to the public header (\`include/db.h\`). The release script will refuse to run until the plugin is updated by hand.
 
           - **current bundled:** $CURRENT
           - **upstream latest:** $UPSTREAM
           - Upstream release notes: https://github.com/tidesdb/tidesdb/releases/tag/$UPSTREAM
 
-          ## Risky additions in tidesdb.h
+          ## Risky additions in the public header
 
           \`\`\`
           ${{ steps.diff.outputs.risky }}
