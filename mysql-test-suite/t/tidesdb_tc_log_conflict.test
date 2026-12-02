@@ -67,6 +67,20 @@ BEGIN; INSERT INTO t2 VALUES (2); INSERT INTO t1 VALUES (6, 6); ROLLBACK;
 SELECT id FROM t2;
 SELECT id FROM t1 ORDER BY id;
 
+--echo # A TidesDB conflict in a mixed transaction leaves nothing of it: the
+--echo # InnoDB half must not commit (two-phase, not the one-phase shortcut)
+--connection c1
+BEGIN; INSERT INTO t2 VALUES (3); UPDATE t1 SET v = v + 1 WHERE id = 1;
+--connection c2
+BEGIN; UPDATE t1 SET v = v + 1 WHERE id = 1; COMMIT;
+--connection c1
+--error ER_ERROR_DURING_COMMIT,ER_LOCK_DEADLOCK,ER_LOCK_WAIT_TIMEOUT
+COMMIT;
+--connection default
+SELECT id FROM t2 ORDER BY id;
+--echo # bumped once, by c2
+SELECT v FROM t1 WHERE id = 1;
+
 --echo # A locking read or a no-match UPDATE is not a write under read_only
 CREATE USER u1@localhost;
 GRANT SELECT, UPDATE ON test.* TO u1@localhost;

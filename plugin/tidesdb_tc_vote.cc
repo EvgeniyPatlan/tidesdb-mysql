@@ -57,3 +57,14 @@ void tdb_tc_vote_mark_write(Ha_trx_info *vote)
 {
     if (vote->is_started()) vote->set_trx_read_write();
 }
+
+bool tdb_tc_vote_sole_writer(THD *thd, const Ha_trx_info *vote, const handlerton *self)
+{
+    if (tc_log != &tc_log_mmap || !vote->is_started() || !vote->is_trx_read_write()) return false;
+    for (auto const &ha_info : thd->get_transaction()->ha_trx_info(Transaction_ctx::SESSION))
+    {
+        if (!ha_info.is_trx_read_write()) continue;
+        if (ha_info.ht() != self && ha_info.ht() != vote_hton()) return false;
+    }
+    return true;
+}

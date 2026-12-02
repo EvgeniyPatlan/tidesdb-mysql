@@ -2254,7 +2254,22 @@ static int tidesdb_prepare(handlerton *, THD *thd, bool all)
         return HA_ERR_INTERNAL_ERROR;
     }
 
-    int rc = tidesdb_txn_prepare(trx->txn, xid_buf, xid_len);
+    /* With the binary log off, the no-op vote (tidesdb_tc_vote.h) is what
+       makes the server run prepare for a TidesDB-only transaction, so a
+       conflict surfaces here, before tc.log records the XID. No other engine
+       has to agree, so a durable PREPARE record buys nothing: commit in one
+       phase now. The commit hook then finds the transaction committed and
+       only releases it. That is one durable WAL write instead of two (PREPARE,
+       then COMMIT), which halved write throughput with the binlog off.
+
+       Crash behaviour is that of a plain single-engine commit. The one new
+       window: if the server failed to log the XID after this (an I/O error on
+       tc.log), it reports the COMMIT as failed and calls the rollback hook,
+       which finds the transaction committed and keeps it -- the client sees
+       an error for a transaction that is durable. */
+    const bool one_phase = tdb_tc_vote_sole_writer(thd, &trx->tc_vote, tidesdb_hton);
+    int rc = one_phase ? tidesdb_txn_commit(trx->txn)
+                       : tidesdb_txn_prepare(trx->txn, xid_buf, xid_len);
     if (rc != TDB_SUCCESS)
     {
         /* Truly unexpected errors get logged; transient conflicts don't spam. */
@@ -2262,9 +2277,10 @@ static int tidesdb_prepare(handlerton *, THD *thd, bool all)
             rc != TDB_ERR_MEMORY_LIMIT && rc != TDB_ERR_TXN_EXPIRED &&
             rc != TDB_ERR_TXN_ABORTED)
             sql_print_error(
-                "[TIDESDB] hton_prepare: tidesdb_txn_prepare returned %d "
+                "[TIDESDB] hton_prepare: tidesdb_txn_%s returned %d "
                 "(dirty=%d gen=%lu)",
-                rc, trx->dirty, (unsigned long)trx->txn_generation);
+                one_phase ? "commit" : "prepare", rc, trx->dirty,
+                (unsigned long)trx->txn_generation);
         tidesdb_txn_rollback(trx->txn);
         tidesdb_txn_free(trx->txn);
         trx->txn = NULL;
