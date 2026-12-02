@@ -36,7 +36,7 @@ loose_tidesdb_data_home_dir = /var/lib/mysql/.tidesdb/
 #tidesdb_default_compression       = LZ4         # NONE | SNAPPY | LZ4 | ZSTD | LZ4_FAST
 #tidesdb_default_sync_mode         = INTERVAL    # NONE | INTERVAL | FULL
 #tidesdb_block_cache_size          = 1073741824  # 1 GiB
-#tidesdb_max_open_sstables         = 512
+#tidesdb_max_open_sstables         = 4096
 #tidesdb_compaction_threads        = 4
 #tidesdb_flush_threads             = 2
 

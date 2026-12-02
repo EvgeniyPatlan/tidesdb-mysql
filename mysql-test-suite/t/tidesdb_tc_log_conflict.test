@@ -1,0 +1,87 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# Issue #11: with the binary log off, each commit-time conflict leaked one
+# tc.log slot. The log holds 511 + 5 * 512 = 3071, so 3200 conflicts hung every
+# later COMMIT. Also checks that the conflict itself still aborts.
+#
+SELECT @@log_bin;
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO t1 VALUES (1, 0);
+
+--connect (c1,localhost,root,,)
+--connect (c2,localhost,root,,)
+
+--disable_query_log
+--disable_result_log
+let $i = 3200;
+while ($i)
+{
+  --connection c1
+  BEGIN;
+  UPDATE t1 SET v = v + 1 WHERE id = 1;
+  --connection c2
+  BEGIN;
+  UPDATE t1 SET v = v + 1 WHERE id = 1;
+  --connection c1
+  COMMIT;
+  --connection c2
+  --error 0,1180,1213,1205
+  COMMIT;
+  if (!$mysql_errno)
+  {
+    --die second committer did not conflict
+  }
+  dec $i;
+}
+--enable_result_log
+--enable_query_log
+
+--connection default
+--echo # Exactly the first committers' updates survive, and commits still work
+SELECT v FROM t1;
+
+--echo # Savepoints with the extra participant
+BEGIN;
+UPDATE t1 SET v = 1 WHERE id = 1;
+SAVEPOINT a;
+INSERT INTO t1 VALUES (2, 2);
+ROLLBACK TO SAVEPOINT a;
+RELEASE SAVEPOINT a;
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+
+--echo # Savepoint set before the first write
+BEGIN;
+SELECT COUNT(*) FROM t1;
+SAVEPOINT b;
+INSERT INTO t1 VALUES (3, 3);
+ROLLBACK TO SAVEPOINT b;
+INSERT INTO t1 VALUES (4, 4);
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+
+--echo # Mixed engines, and rollback
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=InnoDB;
+BEGIN; INSERT INTO t2 VALUES (1); INSERT INTO t1 VALUES (5, 5); COMMIT;
+BEGIN; INSERT INTO t2 VALUES (2); INSERT INTO t1 VALUES (6, 6); ROLLBACK;
+SELECT id FROM t2;
+SELECT id FROM t1 ORDER BY id;
+
+--echo # A locking read or a no-match UPDATE is not a write under read_only
+CREATE USER u1@localhost;
+GRANT SELECT, UPDATE ON test.* TO u1@localhost;
+--connect (c3,localhost,u1,,test)
+BEGIN;
+SELECT id FROM t1 WHERE id = 1 FOR UPDATE;
+--connection default
+SET GLOBAL read_only = 1;
+--connection c3
+COMMIT;
+--connection default
+SET GLOBAL read_only = 0;
+--disconnect c3
+DROP USER u1@localhost;
+
+--disconnect c1
+--disconnect c2
+DROP TABLE t1, t2;

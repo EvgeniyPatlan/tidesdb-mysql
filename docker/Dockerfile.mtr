@@ -5,11 +5,10 @@
 #  Unlike Dockerfile.mysql (which builds ONLY the plugin target and drops the
 #  .so into the stock mysql:9.7 image), this image builds the FULL mysqld +
 #  mysqltest harness from source so the project's mysql-test suite can run
-#  via mtr against the exact (unpatched, v10.0.1) TidesDB engine + v0.3.1 plugin.
-#
-#  The clone / build-tidesdb / configure layers are byte-identical to
-#  Dockerfile.mysql so they reuse the v0.3.0 build cache; only the final
-#  `cmake --build` (full server, not `--target tidesdb`) is new work.
+#  via mtr against the same engine Dockerfile.mysql ships: the pinned TidesDB
+#  tag plus every docker/patches/tidesdb/*.patch, on the same MySQL release.
+#  Keep the MySQL version, engine tag and patch step in step with
+#  Dockerfile.mysql, or this suite tests something other than what ships.
 #
 #  Build:
 #    docker build -f docker/Dockerfile.mtr -t tidesdb/mysql-mtr:9.7 .
@@ -20,7 +19,8 @@
 ###############################################################################
 FROM oraclelinux:9 AS builder
 
-ARG MYSQL_TAG=mysql-9.7.0
+ARG MYSQL_VERSION=9.7.2
+ARG MYSQL_TAG=mysql-${MYSQL_VERSION}
 ARG TIDESDB_TAG=v10.0.1
 
 RUN dnf -y install --setopt=install_weak_deps=False \
@@ -47,8 +47,21 @@ RUN git clone --depth=1 --branch ${MYSQL_TAG} \
 
 RUN git clone --depth=1 --branch ${TIDESDB_TAG} \
         https://github.com/tidesdb/tidesdb.git tidesdb
-# Engine is shipped unpatched as of v9.3.0 (walfix landed in v9.2.5, bloomfix
-# in v9.3.0); see Dockerfile.mysql for the full provenance note.
+
+# Apply the same local engine patches as Dockerfile.mysql (see the provenance
+# note there). Without them the suite ran an engine that does not ship;
+# tidesdb_write_pressure failed on it in our runs and passed with the patch.
+COPY docker/patches/tidesdb/ /build/tidesdb-patches/
+RUN cd /build/tidesdb && \
+    if ls /build/tidesdb-patches/*.patch >/dev/null 2>&1; then \
+        for p in /build/tidesdb-patches/*.patch; do \
+            echo "[patches] applying $p"; \
+            git apply --check "$p" && git apply "$p" || { echo "[patches] FAILED $p"; exit 1; }; \
+        done; \
+    else \
+        echo "[patches] no patches to apply"; \
+    fi
+
 RUN cd tidesdb && \
     cmake -S . -B build-static \
           -DCMAKE_BUILD_TYPE=Release \

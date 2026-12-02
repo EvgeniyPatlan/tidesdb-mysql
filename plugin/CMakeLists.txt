@@ -181,7 +181,7 @@ ENDIF()
 # is nothing left to opt into and no curl/OpenSSL dependency to pull in for it.
 
 ############# Define the storage engine using MySQL's MYSQL_ADD_PLUGIN macro #############
-MYSQL_ADD_PLUGIN(tidesdb ha_tidesdb.cc tidesdb_master_key.cc tidesdb_row_lock.cc
+MYSQL_ADD_PLUGIN(tidesdb ha_tidesdb.cc tidesdb_master_key.cc tidesdb_row_lock.cc tidesdb_tc_vote.cc
                  tidesdb_engine_context.cc tidesdb_fts.cc tidesdb_spatial.cc
                  tidesdb_portability.cc tidesdb_inplace_alter.cc
                  tidesdb_atomic_ddl.cc tidesdb_atomic_ddl_pure.cc

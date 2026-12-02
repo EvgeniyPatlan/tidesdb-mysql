@@ -33,6 +33,7 @@
 #include "sql/field.h"   /* Field, Field_blob, Field_varstring */
 #include "my_base.h"
 #include "thr_lock.h"
+#include "sql/transaction_info.h" /* Ha_trx_info */
 
 extern "C"
 {
@@ -576,6 +577,10 @@ struct tidesdb_trx_t
        Atomic access guarantees the reader sees a published pointer value and
        never a torn write. */
     std::atomic<struct tdb_row_lock_t *> waiting_on;
+
+    /* No-op second participant, see tidesdb_tc_vote.h. Zero-filled means
+       unregistered, which is what MY_ZEROFILL leaves. */
+    Ha_trx_info tc_vote;
 };
 
 /*
@@ -795,6 +800,8 @@ class ha_tidesdb : public handler
     /* private helpers
      */
     int ensure_stmt_txn(); /* lazy txn creation on first data access */
+    int begin_statement(THD *thd, bool write_lock); /* per-statement setup */
+    void end_statement(THD *thd);                    /* per-statement teardown */
     TidesDB_share *get_share();
     const std::string &serialize_row(const uchar *buf);
     void deserialize_row(uchar *buf, const uchar *data, size_t len);
@@ -1078,6 +1085,7 @@ class ha_tidesdb : public handler
         return 0;
     }
     int external_lock(THD *thd, int lock_type) override;
+    int start_stmt(THD *thd, thr_lock_type lock_type) override;
     THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to, enum thr_lock_type lock_type) override;
 
     /* Online DDL -- inplace ALTER family. MySQL's prepare/inplace/commit
