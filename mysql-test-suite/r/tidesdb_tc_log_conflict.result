@@ -54,6 +54,25 @@ id
 1
 4
 5
+# A TidesDB conflict in a mixed transaction leaves nothing of it: the
+# InnoDB half must not commit (two-phase, not the one-phase shortcut)
+BEGIN;
+INSERT INTO t2 VALUES (3);
+UPDATE t1 SET v = v + 1 WHERE id = 1;
+Warnings:
+Warning	6414	Combining the storage engines TidesDB and InnoDB is deprecated, but the statement or transaction updates both the TidesDB table test.t1 and the InnoDB table test.t2.
+BEGIN;
+UPDATE t1 SET v = v + 1 WHERE id = 1;
+COMMIT;
+COMMIT;
+Got one of the listed errors
+SELECT id FROM t2 ORDER BY id;
+id
+1
+# bumped once, by c2
+SELECT v FROM t1 WHERE id = 1;
+v
+2
 # A locking read or a no-match UPDATE is not a write under read_only
 CREATE USER u1@localhost;
 GRANT SELECT, UPDATE ON test.* TO u1@localhost;

@@ -22,8 +22,10 @@
  * blocked in TC_LOG_MMAP::overflow().
  *
  * A no-op second participant raises the read-write count to two. Conflicts are
- * then detected in tidesdb_prepare, before anything is logged. The cost is a
- * durable prepare per transaction, the same as with the binary log on. */
+ * then detected in tidesdb_prepare, before anything is logged. When TidesDB is
+ * the only real writer, tidesdb_prepare commits in one phase there, so the
+ * transaction costs one durable WAL write, as before; only a transaction that
+ * also writes another engine pays for a durable prepare. */
 
 #pragma once
 
@@ -41,3 +43,9 @@ void tdb_tc_vote_register(THD *thd, Ha_trx_info *vote);
 /* Count the participant as read-write. Only for a transaction that wrote rows:
    a read-write entry makes COMMIT subject to read_only and FTWRL. */
 void tdb_tc_vote_mark_write(Ha_trx_info *vote);
+
+/* True when the vote is registered read-write and every other read-write
+   participant of the session is `self` (TidesDB). Then the vote is the only
+   reason the server runs prepare, and TidesDB can commit right there in one
+   phase instead of writing a durable PREPARE record; see tidesdb_prepare. */
+bool tdb_tc_vote_sole_writer(THD *thd, const Ha_trx_info *vote, const handlerton *self);
