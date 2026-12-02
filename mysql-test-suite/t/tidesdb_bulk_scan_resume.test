@@ -1,0 +1,87 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# Bulk INSERT / DELETE commit and reset the connection's transaction every
+# TIDESDB_BULK_INSERT_BATCH_OPS (500) operations. That ended every iterator
+# open on the transaction, so a scan that crossed a batch stopped early and
+# the statement reported success with rows missing:
+#   - DELETE of more than one batch stopped after the first (TidesDB 10.0);
+#   - with TidesDB 10.1+, which detaches iterators on reset, ALTER TABLE ...
+#     COPY, INSERT ... SELECT and CREATE TABLE ... SELECT copied one batch.
+# Every statement below crosses several batches.
+#
+SET SESSION cte_max_recursion_depth = 100000;
+let $rows = 2000;
+
+CREATE TABLE src (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+eval INSERT INTO src SELECT n, n % 97, n FROM
+  (WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < $rows) SELECT n FROM s) q;
+SELECT COUNT(*), SUM(id) FROM src;
+
+--echo # INSERT ... SELECT, autocommit
+CREATE TABLE t1 (id INT PRIMARY KEY, k INT, v INT, KEY (k)) ENGINE=TIDESDB;
+INSERT INTO t1 SELECT * FROM src;
+SELECT COUNT(*), SUM(id) FROM t1;
+
+--echo # INSERT ... SELECT with a join (point reads on the source), in BEGIN
+CREATE TABLE t2 (id INT PRIMARY KEY, k INT, v INT) ENGINE=TIDESDB;
+BEGIN;
+INSERT INTO t2 SELECT a.id, b.k, a.v FROM src a JOIN t1 b ON b.id = a.id;
+COMMIT;
+SELECT COUNT(*), SUM(id) FROM t2;
+
+--echo # CREATE TABLE ... SELECT
+CREATE TABLE t3 (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB SELECT * FROM src;
+SELECT COUNT(*), SUM(id) FROM t3;
+
+--echo # ALTER TABLE ... COPY, autocommit and autocommit=0
+ALTER TABLE t3 ADD COLUMN c INT, ALGORITHM=COPY;
+SELECT COUNT(*), SUM(id) FROM t3;
+SET autocommit = 0;
+ALTER TABLE t3 DROP COLUMN c, ALGORITHM=COPY;
+SET autocommit = 1;
+SELECT COUNT(*), SUM(id) FROM t3;
+
+--echo # DELETE over a full scan
+DELETE FROM t1;
+SELECT COUNT(*) FROM t1;
+
+--echo # DELETE over a primary-key range, a secondary-index range, and descending
+DELETE FROM t2 WHERE id BETWEEN 101 AND 1900;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t2;
+DELETE FROM t3 WHERE v BETWEEN 1 AND 1500;
+SELECT COUNT(*), MIN(id) FROM t3;
+DELETE FROM t3 ORDER BY id DESC LIMIT 400;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t3;
+CREATE TABLE t4 (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB SELECT * FROM src;
+DELETE FROM t4 ORDER BY id DESC LIMIT 1800;
+SELECT COUNT(*), MAX(id) FROM t4;
+
+--echo # DELETE inside BEGIN
+CREATE TABLE t5 (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB SELECT * FROM src;
+BEGIN;
+DELETE FROM t5 WHERE k < 50;
+COMMIT;
+SELECT COUNT(*) = (SELECT COUNT(*) FROM src WHERE k >= 50) AS ok FROM t5;
+
+--echo # DELETE by a long IN list: exact primary-key reads between batches
+CREATE TABLE t6 (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB SELECT * FROM src;
+let $list = 1;
+let $i = 3;
+while ($i < 2000)
+{
+  let $list = $list,$i;
+  inc $i;
+  inc $i;
+}
+--disable_query_log
+eval DELETE FROM t6 WHERE id IN ($list);
+--enable_query_log
+SELECT COUNT(*), SUM(id % 2) AS odd_left FROM t6;
+DROP TABLE t6;
+
+--echo # secondary indexes agree with the rows
+SELECT COUNT(*) FROM t3 FORCE INDEX (k) WHERE k >= 0;
+SELECT COUNT(*) FROM t3 FORCE INDEX (PRIMARY);
+SELECT COUNT(*) FROM t5 FORCE INDEX (v) WHERE v >= 0;
+
+DROP TABLE src, t1, t2, t3, t4, t5;

@@ -233,7 +233,7 @@ id	c1	c2	c3	c4	c5	c6
 DELETE FROM stress_main WHERE id >= 100;
 SELECT COUNT(*) AS base_cnt FROM stress_main;
 base_cnt
-257
+7
 BEGIN;
 INSERT INTO stress_main VALUES (1001, 'w1_a', 11);
 INSERT INTO stress_main VALUES (2001, 'w2_a', 22);
@@ -241,7 +241,7 @@ INSERT INTO stress_main VALUES (1002, 'w1_b', 12);
 INSERT INTO stress_main VALUES (2002, 'w2_b', 23);
 SELECT COUNT(*) AS reader_sees FROM stress_main;
 reader_sees
-259
+9
 COMMIT;
 INSERT INTO stress_main VALUES (2003, 'w2_c', 24);
 SELECT COUNT(*) AS final_cnt FROM stress_main WHERE id >= 1000;
@@ -385,7 +385,7 @@ DROP TABLE stress_trunc;
 BEGIN;
 SELECT COUNT(*) AS ro_cnt FROM stress_main;
 ro_cnt
-266
+16
 SELECT * FROM stress_main WHERE id = 1;
 id	val	score
 1	txn_row_1	110
@@ -424,10 +424,10 @@ DROP TABLE stress_uniq;
 #
 SELECT COUNT(*) AS total FROM stress_main;
 total
-266
+16
 SELECT COUNT(*) AS idx_total FROM stress_main WHERE score >= 0 OR score < 0 OR score IS NULL;
 idx_total
-266
+16
 #
 # === Cleanup ===
 #

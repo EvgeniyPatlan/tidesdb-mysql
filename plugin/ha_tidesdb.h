@@ -552,6 +552,8 @@ class ha_tidesdb_inplace_ctx : public inplace_alter_handler_ctx
   same connection.  The TidesDB txn spans the entire BEGIN...COMMIT
   block (or a single auto-commit statement).
 */
+class ha_tidesdb;
+
 struct tidesdb_trx_t
 {
     tidesdb_txn_t *txn;
@@ -581,6 +583,13 @@ struct tidesdb_trx_t
     /* No-op second participant, see tidesdb_tc_vote.h. Zero-filled means
        unregistered, which is what MY_ZEROFILL leaves. */
     Ha_trx_info tc_vote;
+
+    /* Handlers taking part in the current statement, linked through
+       ha_tidesdb::stmt_next_. A bulk mid-statement commit resets txn, which
+       ends every iterator open on it; the commit walks this list so each
+       handler can save its scan position first and resume after. Zero-filled
+       means empty. */
+    ha_tidesdb *stmt_handlers;
 };
 
 /*
@@ -602,6 +611,38 @@ class ha_tidesdb : public handler
     tidesdb_column_family_t *scan_iter_cf_; /* CF the cached scan_iter was created for */
     tidesdb_txn_t *scan_iter_txn_;          /* txn the cached scan_iter was created on */
     uint64_t scan_iter_txn_gen_;            /* txn_generation when scan_iter was created */
+
+    /* Scan position carried across a bulk mid-statement commit, see
+       scan_save_position / scan_restore_position. */
+    enum scan_saved_t
+    {
+        SCAN_SAVED_NONE,      /* no iterator was open */
+        SCAN_SAVED_AT_KEY,    /* scan_saved_key_ holds the key it was on */
+        SCAN_SAVED_EXHAUSTED  /* it had run off the end */
+    } scan_saved_{SCAN_SAVED_NONE};
+    std::string scan_saved_key_;
+    tidesdb_column_family_t *scan_saved_cf_{nullptr};
+    /* Set when a resumed iterator already sits on the next entry to return
+       (the saved one was deleted meanwhile): the next step must not move. */
+    bool scan_hold_once_{false};
+    bool scan_hold_backward_{false}; /* direction the hold applies to */
+
+    /* Membership in tidesdb_trx_t::stmt_handlers. */
+    tidesdb_trx_t *stmt_trx_{nullptr};
+    ha_tidesdb *stmt_next_{nullptr};
+    void stmt_link(tidesdb_trx_t *trx);
+    void stmt_unlink();
+
+  public:
+    /* Detach every handler from trx->stmt_handlers, before trx is freed. */
+    static void stmt_forget_all(tidesdb_trx_t *trx);
+
+  private:
+    void scan_save_position();
+    void scan_restore_position(tidesdb_trx_t *trx);
+    /* Step the scan iterator forward / back unless a resume asked to hold. */
+    void scan_step_next();
+    void scan_step_prev();
     bool idx_pk_exact_done_;                /* deferred seek after PK exact */
     enum scan_dir_t
     {
