@@ -6076,7 +6076,7 @@ void ha_tidesdb::get_auto_increment(ulonglong offset, ulonglong increment,
 
 /*
   Reset the auto-increment counter(s) to the given value.  MariaDB's default
-  truncate() path calls this after delete_all_rows, and ALTER TABLE ...
+  truncate() path calls this after truncate_data, and ALTER TABLE ...
   AUTO_INCREMENT=N routes here as well.  The next auto-generated ID equals
   `value` itself, so we store `value - 1` (get_auto_increment does
   fetch-add and returns cur+1).  `value == 0` is the TRUNCATE case reset
@@ -6090,7 +6090,7 @@ int ha_tidesdb::reset_auto_increment(ulonglong value)
     ulonglong new_val = value > 0 ? value - 1 : 0;
     share->auto_inc_val.store(new_val, std::memory_order_relaxed);
 
-    /* Hidden PK row-ids are one-based (delete_all_rows stores
+    /* Hidden PK row-ids are one-based (truncate_data stores
        HIDDEN_PK_FIRST_ROW_ID for empty tables).  Treat value==0 as restart. */
     uint64_t new_rowid = value > 0 ? (uint64_t)value : HIDDEN_PK_FIRST_ROW_ID;
     share->next_row_id.store(new_rowid, std::memory_order_relaxed);
@@ -7569,11 +7569,24 @@ int ha_tidesdb::delete_row(const uchar *buf)
     DBUG_RETURN(0);
 }
 
-/* ******************** delete_all_rows (TRUNCATE) ******************** */
+/* ******************** delete_all_rows / TRUNCATE ******************** */
 
+/* The server offers delete_all_rows() for DELETE without WHERE when it is not
+   binlogging rows (binlog off, or statement format). It used to run the
+   TRUNCATE code below, which drops and recreates the column families outside
+   the transaction: ROLLBACK did not restore the rows, other sessions saw them
+   vanish before COMMIT, consistent-snapshot readers lost theirs, and the
+   session's own uncommitted writes were discarded. Declining makes the
+   server delete row by row, inside the transaction, as it does for InnoDB. */
 int ha_tidesdb::delete_all_rows(void)
 {
     DBUG_ENTER("ha_tidesdb::delete_all_rows");
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+}
+
+int ha_tidesdb::truncate_data()
+{
+    DBUG_ENTER("ha_tidesdb::truncate_data");
 
     /* We free cached iterators before dropping/recreating CFs.
        The iterators hold refs to SSTables in the CFs being dropped. */
@@ -7666,7 +7679,7 @@ int ha_tidesdb::delete_all_rows(void)
 
   MySQL 9.7 routes TRUNCATE through handler::truncate(dd::Table*); the default
   returns HA_ERR_WRONG_COMMAND, which surfaces as ER_ILLEGAL_HA. We already do
-  the right work in delete_all_rows() (drop+recreate every CF, reset hidden-PK
+  the right work in truncate_data() (drop+recreate every CF, reset hidden-PK
   counter, discard txn buffers), so this is a one-line delegate.
 
   The dd::Table* arg lets atomic-DDL engines mutate the data-dictionary entry;
@@ -7675,7 +7688,7 @@ int ha_tidesdb::delete_all_rows(void)
 int ha_tidesdb::truncate(dd::Table *table_def [[maybe_unused]])
 {
     DBUG_ENTER("ha_tidesdb::truncate");
-    DBUG_RETURN(delete_all_rows());
+    DBUG_RETURN(truncate_data());
 }
 
 /* ******************** Bulk DML ******************** */

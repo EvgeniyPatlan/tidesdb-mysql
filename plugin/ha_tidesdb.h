@@ -1043,11 +1043,11 @@ class ha_tidesdb : public handler
     int write_row(uchar *buf) override;                        /* MariaDB had `const uchar*` */
     int update_row(const uchar *old_data, uchar *new_data) override;  /* MariaDB had both const */
     int delete_row(const uchar *buf) override;
-    int delete_all_rows(void) override;
-    /* TRUNCATE TABLE — MySQL routes here, default base impl returns
-       HA_ERR_WRONG_COMMAND. We delegate to delete_all_rows() which already
-       does an O(1) CF drop + recreate. (MariaDB only had delete_all_rows.) */
+    int delete_all_rows(void) override; /* declines: DELETE goes row by row */
+    /* TRUNCATE TABLE -- MySQL routes here, default base impl returns
+       HA_ERR_WRONG_COMMAND. O(1) CF drop + recreate via truncate_data(). */
     int truncate(dd::Table *table_def) override;
+    int truncate_data(); /* drop + recreate every CF; DDL only, not transactional */
 
     /* Full-text search */
     int ft_init() override;

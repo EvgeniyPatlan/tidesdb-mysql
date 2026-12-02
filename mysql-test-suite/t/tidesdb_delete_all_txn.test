@@ -1,0 +1,68 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# DELETE without WHERE must be an ordinary transactional delete. With the
+# binary log off (or statement format) the server offers the handler a fast
+# path, delete_all_rows(); the plugin answered it with the TRUNCATE code, which
+# drops and recreates the table's column families. That ignored the
+# transaction: ROLLBACK did not bring the rows back, the session's own
+# uncommitted writes were thrown away, and a concurrent consistent-snapshot
+# reader lost its rows. TRUNCATE itself keeps the fast path.
+#
+SELECT @@log_bin;
+CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY (v)) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+
+--echo # ROLLBACK restores the rows
+BEGIN;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+
+--echo # earlier uncommitted writes in the same transaction are deleted, not lost
+BEGIN;
+INSERT INTO t VALUES (4, 40);
+UPDATE t SET v = 11 WHERE id = 1;
+DELETE FROM t;
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+
+--echo # other sessions keep seeing the rows until COMMIT
+--connect (c1,localhost,root,,)
+--connection default
+BEGIN;
+DELETE FROM t;
+--connection c1
+SELECT COUNT(*) FROM t;
+--connection default
+COMMIT;
+--connection c1
+SELECT COUNT(*) FROM t;
+
+--echo # a consistent-snapshot reader keeps its snapshot
+--connection default
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+--connection c1
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t;
+--connection default
+DELETE FROM t;
+INSERT INTO t VALUES (9, 90);
+--connection c1
+SELECT * FROM t ORDER BY id;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+--disconnect c1
+--connection default
+
+--echo # secondary index agrees
+SELECT COUNT(*) FROM t FORCE INDEX (v) WHERE v >= 0;
+
+--echo # TRUNCATE still empties the table and resets AUTO_INCREMENT
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO ai (v) VALUES (1), (2), (3);
+TRUNCATE TABLE ai;
+INSERT INTO ai (v) VALUES (4);
+SELECT * FROM ai;
+DROP TABLE t, ai;
