@@ -1,0 +1,69 @@
+SELECT @@log_bin;
+@@log_bin
+0
+CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY (v)) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+# ROLLBACK restores the rows
+BEGIN;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+# earlier uncommitted writes in the same transaction are deleted, not lost
+BEGIN;
+INSERT INTO t VALUES (4, 40);
+UPDATE t SET v = 11 WHERE id = 1;
+DELETE FROM t;
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+# other sessions keep seeing the rows until COMMIT
+BEGIN;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+3
+COMMIT;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+# a consistent-snapshot reader keeps its snapshot
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+3
+DELETE FROM t;
+INSERT INTO t VALUES (9, 90);
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+9	90
+# secondary index agrees
+SELECT COUNT(*) FROM t FORCE INDEX (v) WHERE v >= 0;
+COUNT(*)
+1
+# TRUNCATE still empties the table and resets AUTO_INCREMENT
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO ai (v) VALUES (1), (2), (3);
+TRUNCATE TABLE ai;
+INSERT INTO ai (v) VALUES (4);
+SELECT * FROM ai;
+id	v
+1	4
+DROP TABLE t, ai;
