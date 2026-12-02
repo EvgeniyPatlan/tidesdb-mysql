@@ -183,15 +183,12 @@ bool ha_tidesdb::prepare_inplace_alter_table(
     DBUG_ENTER("ha_tidesdb::prepare_inplace_alter_table");
     TDB_PERF_SCOPE(prepare_inplace_alter_table);
 
-    ha_tidesdb_inplace_ctx *ctx;
-    try
-    {
-        ctx = new ha_tidesdb_inplace_ctx();
-    }
-    catch (...)
-    {
-        DBUG_RETURN(true);
-    }
+    /* On the statement's mem_root, like InnoDB's: the server only runs the
+       destructor (Alter_inplace_info::~Alter_inplace_info -> destroy_at) and
+       never frees handler_ctx, so a plain new leaked it on every in-place
+       ALTER. */
+    ha_tidesdb_inplace_ctx *ctx = new (ha_thd()->mem_root) ha_tidesdb_inplace_ctx();
+    if (!ctx) DBUG_RETURN(true);
     ha_alter_info->handler_ctx = ctx;
 
     tidesdb_column_family_config_t cfg = build_cf_config(TDB_TABLE_OPTIONS(table));
