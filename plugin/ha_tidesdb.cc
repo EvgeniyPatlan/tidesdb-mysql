@@ -9241,125 +9241,147 @@ int ha_tidesdb::external_lock(THD *thd, int lock_type)
     TDB_PERF_SCOPE(external_lock);
 
     if (lock_type != F_UNLCK)
-    {
-        /* We resolve per-statement THD shape once and cache to ensure_stmt_txn
-           reads the cache instead of re-calling thd_sql_command() and
-           thd_test_options(). */
-        int sql_cmd = thd_sql_command(thd);
-        bool is_ddl = (sql_cmd == SQLCOM_ALTER_TABLE || sql_cmd == SQLCOM_CREATE_INDEX ||
-                       sql_cmd == SQLCOM_DROP_INDEX || sql_cmd == SQLCOM_TRUNCATE ||
-                       sql_cmd == SQLCOM_OPTIMIZE || sql_cmd == SQLCOM_CREATE_TABLE ||
-                       sql_cmd == SQLCOM_DROP_TABLE);
-        bool is_autocommit = !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+        DBUG_RETURN(begin_statement(thd, lock_type == F_WRLCK));
 
-        cached_sql_cmd_ = sql_cmd;
-        cached_is_autocommit_ = is_autocommit;
-        cached_stmt_shape_valid_ = true;
-
-        tidesdb_isolation_level_t effective_iso;
-        if (is_ddl || is_autocommit)
-            effective_iso = TDB_ISOLATION_READ_COMMITTED;
-        else
-            effective_iso = resolve_effective_isolation(
-                thd, share ? share->isolation_level : TDB_ISOLATION_SNAPSHOT);
-        tidesdb_trx_t *trx = get_or_create_trx(thd, ht, effective_iso);
-        if (!trx) DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-
-        stmt_txn = trx->txn;
-        stmt_txn_dirty = false;
-        stmt_has_write_lock_ |= (lock_type == F_WRLCK);
-
-        /* We cache THD and trx pointers for fast access in hot paths
-           (index_read_map, update_row, delete_row, ensure_stmt_txn).
-           Eliminates ha_thd() virtual dispatch and thd_get_ha_data()
-           hash lookup on every row operation. */
-        cached_thd_ = thd;
-        cached_trx_ = trx;
-
-        /* We register at statement level (its always needed per statement) */
-        trans_register_ha(thd, false, ht, 0);
-
-        /* We register at transaction level if inside BEGIN block */
-        if (!is_autocommit)
-        {
-            trans_register_ha(thd, true, ht, 0);
-            tdb_tc_vote_register(thd, &trx->tc_vote);
-        }
-    }
-    else
-    {
-        /* For multi-statement transactions (BEGIN...COMMIT), the txn stays
-           the same across statements.  Preserve scan_iter and dup_iter_cache
-           across READ-ONLY statements so the next statement can reuse them
-           (avoids O(sstables) merge-heap rebuild).
-           After WRITE statements, iterators must be invalidated because
-           new txn ops (puts/deletes) are not visible to iterators created
-           before those ops were added.  For autocommit, always free. */
-        bool in_multi_stmt =
-            cached_stmt_shape_valid_
-                ? !cached_is_autocommit_
-                : (bool)thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
-
-        /* An iterator carries the view it was created with. Re-seeking it does
-           not pick it up again, so keeping one across statements is only sound
-           while the transaction's view is meant to be frozen -- repeatable read
-           and above, where a statement seeing nothing newer is the contract.
-
-           At read committed it is not sound: each statement is supposed to see
-           what has committed since the last one, and a kept iterator shows the
-           view from whenever it happened to be built. Whether that was visible
-           before depended on where the newer write landed -- a write that went
-           to a structure the iterator reads live would show up, one that did
-           not would be missed silently, with no error and a plainly wrong
-           result. Freeing it per statement is what makes read committed mean
-           what it says here. */
-        const bool frozen_view =
-            cached_trx_ && cached_trx_->isolation_level >= TDB_ISOLATION_REPEATABLE_READ;
-
-        if (!in_multi_stmt || stmt_txn_dirty || !frozen_view)
-        {
-            if (scan_iter)
-            {
-                tidesdb_iter_free(scan_iter);
-                scan_iter = NULL;
-                scan_iter_cf_ = NULL;
-                scan_iter_txn_ = NULL;
-            }
-            if (dup_iter_count_ > 0) free_dup_iter_cache();
-        }
-
-        /* We bump update_time once per write-statement for information_schema.
-           We use cached_time_ if available to avoid another time() syscall. */
-        if (stmt_txn_dirty && share)
-            share->update_time.store(cached_time_valid_ ? cached_time_ : time(0),
-                                     std::memory_order_relaxed);
-
-        /* We invalidate all per-statement caches so the next statement
-           picks up any changes (key rotation, session variable changes,
-           clock advance). */
-        enc_key_ver_valid_ = false;
-        cached_time_valid_ = false;
-        cached_thdvars_valid_ = false;
-
-        stmt_txn = NULL;
-        stmt_txn_dirty = false;
-        stmt_has_write_lock_ = false;
-        cached_thd_ = NULL;
-        cached_trx_ = NULL;
-        /* We reset trx_registered_ for autocommit, the txn will be freed
-           in tidesdb_commit and a new one created next time.
-           For multi-stmt (BEGIN...COMMIT), keep it true since the txn persists. */
-        bool was_autocommit = cached_stmt_shape_valid_
-                                  ? cached_is_autocommit_
-                                  : !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
-        if (was_autocommit) trx_registered_ = false;
-
-        /* We invalidate statement shape cache last so the above checks still
-           see it. */
-        cached_stmt_shape_valid_ = false;
-    }
-
+    end_statement(thd);
     DBUG_RETURN(0);
+}
+
+/* Under LOCK TABLES the server calls external_lock once, at LOCK TABLES, and
+   start_stmt for every statement after that. Each of those statements is
+   committed on its own (or joins the open transaction), so the handler must
+   drop what it cached for the previous statement and pick up the current
+   transaction, exactly as an external_lock(F_UNLCK) / external_lock(lock)
+   pair would. Without this the handler kept the transaction from LOCK TABLES
+   time, which that statement's commit had already finished, and the next
+   write failed with an internal error. */
+int ha_tidesdb::start_stmt(THD *thd, thr_lock_type lock_type)
+{
+    DBUG_ENTER("ha_tidesdb::start_stmt");
+    end_statement(thd);
+    DBUG_RETURN(begin_statement(
+        thd, lock_type == TL_READ_WITH_SHARED_LOCKS || lock_type >= TL_FIRST_WRITE));
+}
+
+int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
+{
+    /* We resolve per-statement THD shape once and cache to ensure_stmt_txn
+       reads the cache instead of re-calling thd_sql_command() and
+       thd_test_options(). */
+    int sql_cmd = thd_sql_command(thd);
+    bool is_ddl = (sql_cmd == SQLCOM_ALTER_TABLE || sql_cmd == SQLCOM_CREATE_INDEX ||
+                   sql_cmd == SQLCOM_DROP_INDEX || sql_cmd == SQLCOM_TRUNCATE ||
+                   sql_cmd == SQLCOM_OPTIMIZE || sql_cmd == SQLCOM_CREATE_TABLE ||
+                   sql_cmd == SQLCOM_DROP_TABLE);
+    bool is_autocommit = !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+
+    cached_sql_cmd_ = sql_cmd;
+    cached_is_autocommit_ = is_autocommit;
+    cached_stmt_shape_valid_ = true;
+
+    tidesdb_isolation_level_t effective_iso;
+    if (is_ddl || is_autocommit)
+        effective_iso = TDB_ISOLATION_READ_COMMITTED;
+    else
+        effective_iso = resolve_effective_isolation(
+            thd, share ? share->isolation_level : TDB_ISOLATION_SNAPSHOT);
+    tidesdb_trx_t *trx = get_or_create_trx(thd, ht, effective_iso);
+    if (!trx) return HA_ERR_OUT_OF_MEM;
+
+    stmt_txn = trx->txn;
+    stmt_txn_dirty = false;
+    stmt_has_write_lock_ |= write_lock;
+
+    /* We cache THD and trx pointers for fast access in hot paths
+       (index_read_map, update_row, delete_row, ensure_stmt_txn).
+       Eliminates ha_thd() virtual dispatch and thd_get_ha_data()
+       hash lookup on every row operation. */
+    cached_thd_ = thd;
+    cached_trx_ = trx;
+
+    /* We register at statement level (its always needed per statement) */
+    trans_register_ha(thd, false, ht, 0);
+
+    /* We register at transaction level if inside BEGIN block */
+    if (!is_autocommit)
+    {
+        trans_register_ha(thd, true, ht, 0);
+        tdb_tc_vote_register(thd, &trx->tc_vote);
+    }
+    return 0;
+}
+
+void ha_tidesdb::end_statement(THD *thd)
+{
+    /* For multi-statement transactions (BEGIN...COMMIT), the txn stays
+       the same across statements.  Preserve scan_iter and dup_iter_cache
+       across READ-ONLY statements so the next statement can reuse them
+       (avoids O(sstables) merge-heap rebuild).
+       After WRITE statements, iterators must be invalidated because
+       new txn ops (puts/deletes) are not visible to iterators created
+       before those ops were added.  For autocommit, always free. */
+    bool in_multi_stmt =
+        cached_stmt_shape_valid_
+            ? !cached_is_autocommit_
+            : (bool)thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+
+    /* An iterator carries the view it was created with. Re-seeking it does
+       not pick it up again, so keeping one across statements is only sound
+       while the transaction's view is meant to be frozen -- repeatable read
+       and above, where a statement seeing nothing newer is the contract.
+
+       At read committed it is not sound: each statement is supposed to see
+       what has committed since the last one, and a kept iterator shows the
+       view from whenever it happened to be built. Whether that was visible
+       before depended on where the newer write landed -- a write that went
+       to a structure the iterator reads live would show up, one that did
+       not would be missed silently, with no error and a plainly wrong
+       result. Freeing it per statement is what makes read committed mean
+       what it says here. */
+    const bool frozen_view =
+        cached_trx_ && cached_trx_->isolation_level >= TDB_ISOLATION_REPEATABLE_READ;
+
+    if (!in_multi_stmt || stmt_txn_dirty || !frozen_view)
+    {
+        if (scan_iter)
+        {
+            tidesdb_iter_free(scan_iter);
+            scan_iter = NULL;
+            scan_iter_cf_ = NULL;
+            scan_iter_txn_ = NULL;
+        }
+        if (dup_iter_count_ > 0) free_dup_iter_cache();
+    }
+
+    /* We bump update_time once per write-statement for information_schema.
+       We use cached_time_ if available to avoid another time() syscall. */
+    if (stmt_txn_dirty && share)
+        share->update_time.store(cached_time_valid_ ? cached_time_ : time(0),
+                                 std::memory_order_relaxed);
+
+    /* We invalidate all per-statement caches so the next statement
+       picks up any changes (key rotation, session variable changes,
+       clock advance). */
+    enc_key_ver_valid_ = false;
+    cached_time_valid_ = false;
+    cached_thdvars_valid_ = false;
+
+    stmt_txn = NULL;
+    stmt_txn_dirty = false;
+    stmt_has_write_lock_ = false;
+    cached_thd_ = NULL;
+    cached_trx_ = NULL;
+    /* We reset trx_registered_ for autocommit, the txn will be freed
+       in tidesdb_commit and a new one created next time.
+       For multi-stmt (BEGIN...COMMIT), keep it true since the txn persists. */
+    bool was_autocommit = cached_stmt_shape_valid_
+                              ? cached_is_autocommit_
+                              : !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+    if (was_autocommit) trx_registered_ = false;
+
+    /* We invalidate statement shape cache last so the above checks still
+       see it. */
+    cached_stmt_shape_valid_ = false;
 }
 
 THR_LOCK_DATA **ha_tidesdb::store_lock(THD *thd, THR_LOCK_DATA **to, enum thr_lock_type lock_type)

@@ -1,0 +1,57 @@
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=TIDESDB;
+INSERT INTO t1 VALUES (1, 1);
+# autocommit: every statement commits on its own
+LOCK TABLES t1 WRITE;
+INSERT INTO t1 VALUES (2, 2);
+UPDATE t1 SET v = 20 WHERE id = 2;
+INSERT INTO t1 VALUES (3, 3);
+DELETE FROM t1 WHERE id = 3;
+INSERT INTO t1 VALUES (1, 9);
+ERROR 23000: Duplicate entry '1' for key 't1.PRIMARY'
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	20
+UNLOCK TABLES;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	20
+# the writes are visible to another connection
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	20
+# autocommit=0: COMMIT and ROLLBACK inside LOCK TABLES
+SET autocommit = 0;
+LOCK TABLES t1 WRITE, t2 WRITE;
+INSERT INTO t1 VALUES (10, 10);
+INSERT INTO t2 VALUES (10);
+COMMIT;
+INSERT INTO t1 VALUES (11, 11);
+ROLLBACK;
+INSERT INTO t1 VALUES (12, 12);
+COMMIT;
+UNLOCK TABLES;
+SET autocommit = 1;
+SELECT * FROM t1 WHERE id >= 10 ORDER BY id;
+id	v
+10	10
+12	12
+SELECT * FROM t2;
+id
+10
+SELECT * FROM t1 WHERE id >= 10 ORDER BY id;
+id	v
+10	10
+12	12
+# READ lock: reads work, writes are refused by the server
+LOCK TABLES t1 READ;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+4
+INSERT INTO t1 VALUES (20, 20);
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+UNLOCK TABLES;
+DROP TABLE t1, t2;
