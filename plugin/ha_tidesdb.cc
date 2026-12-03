@@ -9644,45 +9644,28 @@ int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
 
 void ha_tidesdb::end_statement(THD *thd)
 {
-    /* For multi-statement transactions (BEGIN...COMMIT), the txn stays
-       the same across statements.  Preserve scan_iter and dup_iter_cache
-       across READ-ONLY statements so the next statement can reuse them
-       (avoids O(sstables) merge-heap rebuild).
-       After WRITE statements, iterators must be invalidated because
-       new txn ops (puts/deletes) are not visible to iterators created
-       before those ops were added.  For autocommit, always free. */
-    bool in_multi_stmt =
-        cached_stmt_shape_valid_
-            ? !cached_is_autocommit_
-            : (bool)thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+    /* Free every iterator this handler cached, at the end of every statement.
 
-    /* An iterator carries the view it was created with. Re-seeking it does
-       not pick it up again, so keeping one across statements is only sound
-       while the transaction's view is meant to be frozen -- repeatable read
-       and above, where a statement seeing nothing newer is the contract.
-
-       At read committed it is not sound: each statement is supposed to see
-       what has committed since the last one, and a kept iterator shows the
-       view from whenever it happened to be built. Whether that was visible
-       before depended on where the newer write landed -- a write that went
-       to a structure the iterator reads live would show up, one that did
-       not would be missed silently, with no error and a plainly wrong
-       result. Freeing it per statement is what makes read committed mean
-       what it says here. */
-    const bool frozen_view =
-        cached_trx_ && cached_trx_->isolation_level >= TDB_ISOLATION_REPEATABLE_READ;
-
-    if (!in_multi_stmt || stmt_txn_dirty || !frozen_view)
+       A handler is used by one thread per statement, but between statements
+       it goes back to the table cache and the next statement to open the
+       table may be another connection's. An iterator kept here still belongs
+       to this connection's transaction, which in TidesDB v10.1+ links every
+       open iterator into a list that txn_reset and txn_free walk. If another
+       connection then freed it (on a generation mismatch, or in close()), it
+       unlinked the iterator from our transaction's list while our thread
+       reset that same transaction: two threads editing one list, no lock, and
+       a crash in engine_iter_detach under sysbench oltp_read_write. Keeping
+       iterators across read-only statements of a REPEATABLE READ transaction
+       saved one merge-heap build per statement; it cannot be done safely from
+       a handler, so the next statement builds its own. */
+    if (scan_iter)
     {
-        if (scan_iter)
-        {
-            tidesdb_iter_free(scan_iter);
-            scan_iter = NULL;
-            scan_iter_cf_ = NULL;
-            scan_iter_txn_ = NULL;
-        }
-        if (dup_iter_count_ > 0) free_dup_iter_cache();
+        tidesdb_iter_free(scan_iter);
+        scan_iter = NULL;
+        scan_iter_cf_ = NULL;
+        scan_iter_txn_ = NULL;
     }
+    if (dup_iter_count_ > 0) free_dup_iter_cache();
 
     /* We bump update_time once per write-statement for information_schema.
        We use cached_time_ if available to avoid another time() syscall. */
