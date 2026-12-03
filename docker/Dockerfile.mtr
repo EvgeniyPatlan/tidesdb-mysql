@@ -21,7 +21,7 @@ FROM oraclelinux:9 AS builder
 
 ARG MYSQL_VERSION=9.7.2
 ARG MYSQL_TAG=mysql-${MYSQL_VERSION}
-ARG TIDESDB_TAG=v10.0.1
+ARG TIDESDB_TAG=v10.2.1
 
 RUN dnf -y install --setopt=install_weak_deps=False \
         oracle-epel-release-el9 oraclelinux-developer-release-el9 && \

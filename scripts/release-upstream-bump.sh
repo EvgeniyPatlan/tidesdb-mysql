@@ -14,7 +14,8 @@
 #    1. Preflight (clean tree, on main, in sync with origin, docker + gh).
 #    2. Resolve TIDESDB_VERSION (default: latest upstream release) +
 #       PLUGIN_VERSION (default: patch-bump the current tag).
-#    3. Sanity-check the public-API diff of tidesdb.h between the current
+#    3. Sanity-check the public-API diff of the engine header (include/db.h;
+#       src/tidesdb.h before v10) between the current
 #       bundled engine and the target -- BAIL if new TDB_ERR_* / enums appear
 #       (those need a manual plugin code update before this script can finish).
 #    4. Bump all source version refs (3 Dockerfiles + 2 scripts + 3 bench
@@ -165,24 +166,20 @@ resolve_versions() {
 
 # ---- 3. tidesdb.h API surface diff -----------------------------------------
 header_diff_check() {
-    log "checking tidesdb.h public API diff $OLD_TIDESDB_VERSION...$TIDESDB_VERSION"
-    local patch
-    patch=$(gh api "repos/tidesdb/tidesdb/compare/$OLD_TIDESDB_VERSION...$TIDESDB_VERSION" \
-        --jq '.files[] | select(.filename=="src/tidesdb.h") | .patch' 2>/dev/null || true)
-    if [ -z "$patch" ]; then
-        log "  (no tidesdb.h changes -- pure binary/internal bump)"
-        return 0
-    fi
-    # look for new TDB_ERR_* constants or enum value additions
-    local risky
-    risky=$(printf '%s\n' "$patch" | grep -E '^\+#define[[:space:]]+TDB_ERR_|^\+[[:space:]]*TDB_[A-Z0-9_]+[[:space:]]*=' || true)
-    if [ -n "$risky" ]; then
-        echo "---- risky additions to tidesdb.h ----" >&2
-        echo "$risky" >&2
-        echo "--------------------------------------" >&2
-        die "new public enums / error codes in tidesdb.h -- update plugin/ha_tidesdb.cc (tdb_rc_to_ha + transient lists) by hand before re-running"
-    fi
-    log "  no new public enums or error codes -- pure patch surface"
+    log "checking the TidesDB public header diff $OLD_TIDESDB_VERSION...$TIDESDB_VERSION"
+    local risky rc
+    risky=$("$REPO/scripts/tidesdb-header-diff.sh" "$OLD_TIDESDB_VERSION" "$TIDESDB_VERSION")
+    rc=$?
+    case $rc in
+        0) log "  no new public enums or error codes -- pure patch surface" ;;
+        1)
+            echo "---- risky additions to the public header ----" >&2
+            echo "$risky" >&2
+            echo "----------------------------------------------" >&2
+            die "new public enums / error codes -- update plugin/ha_tidesdb.cc (tdb_rc_to_ha + transient lists) by hand before re-running"
+            ;;
+        *) die "could not compare the public header (see above); refusing to assume it is unchanged" ;;
+    esac
 }
 
 # ---- 4. bump version refs --------------------------------------------------
