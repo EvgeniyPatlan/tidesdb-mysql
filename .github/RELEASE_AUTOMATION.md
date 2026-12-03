@@ -6,7 +6,7 @@ keeping Docker Hub credentials on your workstation:
 | Stage | Where | What it does |
 |-------|-------|--------------|
 | **1. Detect** — `.github/workflows/check-upstream-tidesdb.yml` | GitHub-hosted runner (free), daily @ 04:00 UTC + manual | Diffs `Dockerfile.mysql` against `gh api repos/tidesdb/tidesdb/releases/latest`; opens an issue when there's something to bump (`upstream-bump`; also `needs-plugin-update` if `tidesdb.h` adds new public enums / error codes). |
-| **2. Prepare + tag** — `.github/workflows/release.yml` | self-hosted runner, manual `workflow_dispatch` | Runs `scripts/release-upstream-bump.sh`: bumps refs, rebuilds images, runs the four validation gates, writes the validation report, commits + tags, pushes main, pushes the tag. **Stops there.** |
+| **2. Prepare + tag** — `.github/workflows/release.yml` | self-hosted runner, manual `workflow_dispatch` | Runs `scripts/release-upstream-bump.sh`: bumps refs, rebuilds images, runs the three validation gates, writes the validation report, commits + tags, pushes main, pushes the tag. **Stops there.** |
 | **3. Publish** — `scripts/release-docker.sh` | your workstation, manual | Tags and pushes the three Docker Hub destinations from the local `tidesdb/mysql:9.7` image and creates the GitHub release. Docker Hub credentials never leave the workstation. |
 
 Detection is unattended; the prepare+tag workflow is one click in Actions; the
@@ -104,9 +104,10 @@ turns it back on.
 
 3. **The release workflow runs on your self-hosted runner.** It:
    - reruns the preflight checks,
-   - rebuilds the three images (`tidesdb/mysql:9.7`, `tidesdb/mysql-mtr:9.7`,
-     `tidesdb/mwbench:<engine>`),
-   - runs MTR + mwbench + SIGKILL recovery + WARE=100 throughput,
+   - rebuilds the two images (`tidesdb/mysql:9.7`, `tidesdb/mysql-mtr:9.7`),
+   - runs MTR + SIGKILL recovery + WARE=100 throughput, each HammerDB run
+     followed by the TPC-C consistency check (HammerDB `checkschema`; it
+     replaced the mwbench gate, whose upstream repository no longer exists),
    - writes `docs/<engine>-validation-report.md`,
    - updates CHANGELOG.md and KNOWN-ISSUES.md,
    - commits two themed commits and tags `v<plugin>`,

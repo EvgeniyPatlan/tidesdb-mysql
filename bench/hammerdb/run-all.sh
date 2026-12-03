@@ -11,15 +11,13 @@
 # Env knobs:
 #   SMOKE=1        shrinks every test profile for a fast pipeline check
 #   IMAGE          DB image (default tidesdb/mysql:9.7)
-#   MWBENCH_IMAGE  engine-integrity image (default tidesdb/mwbench:9.3.2)
 #   ENGINE_B       baseline engine for the head-to-head (default innodb)
-#   SKIP=<n,n,n>   skip steps by number; step 0 is the mwbench integrity gate
+#   SKIP=<n,n,n>   skip steps by number
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 BENCH=$(cd "$HERE/.." && pwd)
 IMAGE=${IMAGE:-tidesdb/mysql:9.7}
-MWBENCH_IMAGE=${MWBENCH_IMAGE:-tidesdb/mwbench:9.3.2}
 ENGINE_B=${ENGINE_B:-innodb}
 SKIP=${SKIP:-}
 
@@ -56,23 +54,10 @@ trap 'cleanup_containers; log "trap cleanup"' EXIT
 # Helper: most-recently-created result dir matching a glob.
 latest_dir() { ls -1dt $1 2>/dev/null | head -1; }
 
-# --- 0. Engine integrity pre-gate (mwbench, no MySQL) ------------------
-# Runs FIRST as a fail-fast: stresses the bundled TidesDB engine directly
-# (heavy ingest + concurrent byte-verified reads + delete/compact) and
-# fails on any lost write or value corruption. Cheap insurance before the
-# longer MySQL-level steps. Uses its own image (tidesdb/mwbench).
-if ! skipped 0; then
-  log "=== STEP 0/6: engine integrity (mwbench, engine-direct) ==="
-  if docker image inspect "$MWBENCH_IMAGE" >/dev/null 2>&1; then
-    if [ "${SMOKE:-0}" = 1 ]; then MW_ENV=(QUICK=1); else MW_ENV=(TARGET_GIB=8); fi
-    env "${MW_ENV[@]}" IMG="$MWBENCH_IMAGE" \
-      "$BENCH/mwbench/run-mwbench.sh" > "$SUITE/raw/00-mwbench.log" 2>&1 || true
-    D=$(latest_dir "$BENCH/results/mwbench-*")
-    [ -n "$D" ] && cp -a "$D" "$SUITE/00-mwbench" 2>/dev/null || true
-  else
-    log "STEP 0: skipped -- image $MWBENCH_IMAGE not found (build docker/Dockerfile.mwbench)"
-  fi
-fi
+# The engine-direct integrity pre-gate (mwbench) was removed: its upstream
+# repository no longer exists. Data integrity is checked by HammerDB's TPC-C
+# consistency check (checkschema), which run-hammerdb.sh and recovery-test.sh
+# run after every workload.
 
 # --- 1. Correctness baseline (TPROC-C, modest profile) -----------------
 if ! skipped 1; then
