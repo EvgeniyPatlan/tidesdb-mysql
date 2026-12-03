@@ -170,6 +170,30 @@ while IFS=$'\t' read -r w d next_post; do
   fi
 done < "$OUT/post_recovery_district.txt"
 
+# TPC-C consistency check on the recovered data: every committed transaction
+# must be there whole. Run from a fresh client container, since the one that
+# drove the killed workload still holds its virtual users.
+CHECK_OK=0; CHECK_STATE=ERROR
+if [ $RECOVERED = 1 ]; then
+  echo "[rec] === STAGE 8: TPC-C consistency check (HammerDB checkschema) ==="
+  # The restart emptied caching_sha2_password's cache, and HammerDB connects
+  # without TLS: log in once over TLS first, as stage 1 does.
+  wait_db_tcp || echo "[rec] bench user cannot log in over TCP after recovery"
+  docker run -d --name "$CLI-chk" --network "$NET" hammerdb:5.0 >/dev/null
+  render "$HERE/check.tcl" > /tmp/rec_check.tcl
+  docker cp /tmp/rec_check.tcl "$CLI-chk":/opt/hammerdb/check.tcl
+  docker exec "$CLI-chk" sh -c 'cd /opt/hammerdb && ./hammerdbcli auto check.tcl' \
+    > "$OUT/check.log" 2>&1
+  docker rm -f "$CLI-chk" >/dev/null 2>&1 || true
+  # PASS, FAIL (a condition does not hold) or ERROR (the check did not get to
+  # the data: connection, login or HammerDB problem -- not a data verdict).
+  if grep -qa 'Schema has been checked successfully' "$OUT/check.log" && \
+     ! grep -qa 'FINISHED FAILED' "$OUT/check.log"; then CHECK_OK=1; CHECK_STATE=PASS
+  elif grep -qa 'Check consistency' "$OUT/check.log"; then CHECK_STATE=FAIL
+  else CHECK_STATE=ERROR; fi
+  echo "[rec] consistency check $CHECK_STATE (see check.log)"
+fi
+
 {
   echo "Crash-recovery test -- $TS"
   echo "DB image: tidesdb/mysql:9.7  unified_memtable=${UMT:-?}"
@@ -179,15 +203,20 @@ done < "$OUT/post_recovery_district.txt"
   echo "post-kill recovery : $([ $RECOVERED = 1 ] && echo OK || echo 'FAILED (mysqld did not return)')"
   echo "committed-row loss : $([ $LOSS = 0 ] && echo NONE || echo "DETECTED -- $LOSS_DETAIL")"
   echo "order-row gaps     : $([ -z "$ORDER_GAPS" ] && echo NONE || echo "DETECTED -- $ORDER_GAPS")"
+  echo "consistency check  : $CHECK_STATE (TPC-C conditions 1-4)"
   echo
-  if [ $BUILD_OK = 1 ] && [ $RECOVERED = 1 ] && [ $LOSS = 0 ] && [ -z "$ORDER_GAPS" ]; then
-    echo "verdict: PASS -- WAL durably recovered all committed work after SIGKILL"
+  if [ $BUILD_OK = 1 ] && [ $RECOVERED = 1 ] && [ $LOSS = 0 ] && [ -z "$ORDER_GAPS" ] && [ $CHECK_OK = 1 ]; then
+    echo "verdict: PASS -- WAL durably recovered all committed work after SIGKILL, and it is consistent"
   elif [ $RECOVERED = 0 ]; then
     echo "verdict: FAIL -- mysqld did not recover (see post_kill_dblog.txt)"
   elif [ $LOSS != 0 ]; then
     echo "verdict: FAIL -- durability violation: committed d_next_o_id rolled back"
   elif [ -n "$ORDER_GAPS" ]; then
     echo "verdict: FAIL -- committed orders missing post-recovery (WAL replay incomplete)"
+  elif [ "$CHECK_STATE" = FAIL ]; then
+    echo "verdict: FAIL -- recovered data breaks a TPC-C consistency condition (see check.log)"
+  elif [ "$CHECK_STATE" != PASS ]; then
+    echo "verdict: FAIL -- the consistency check could not run (see check.log); not a data verdict"
   else
     echo "verdict: INCONCLUSIVE"
   fi

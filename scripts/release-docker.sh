@@ -154,7 +154,7 @@ $UPSTREAM_BODY
 ### Validation
 
 Full validation suite green — see [$RPT](https://github.com/EvgeniyPatlan/tidesdb-mysql/blob/main/$RPT):
-MTR · mwbench integrity (deletes on) · HammerDB SIGKILL crash-recovery · HammerDB WARE=100 throughput.
+MTR · HammerDB SIGKILL crash-recovery · HammerDB WARE=100 throughput, each HammerDB run followed by the TPC-C consistency check (`checkschema`).
 
 ### Docker
 

@@ -269,6 +269,23 @@ docker cp /tmp/hdb_run.tcl "$CLI":/opt/hammerdb/run.tcl
 docker exec "$CLI" sh -c 'cd /opt/hammerdb && ./hammerdbcli auto run.tcl' \
   > "$OUT/run.log" 2>&1
 
+# --- TPC-C consistency check after the run (HammerDB checkschema)
+CHECK_OK=0; CHECK_STATE=ERROR
+if [ $BUILD_OK = 1 ]; then
+  echo "[hdb] === TPC-C consistency check (checkschema) ==="
+  render "$HERE/check.tcl" > /tmp/hdb_check.tcl
+  docker cp /tmp/hdb_check.tcl "$CLI":/opt/hammerdb/check.tcl
+  docker exec "$CLI" sh -c 'cd /opt/hammerdb && ./hammerdbcli auto check.tcl' \
+    > "$OUT/check.log" 2>&1
+  # PASS, FAIL (a condition does not hold) or ERROR (the check did not get to
+  # the data: connection, login or HammerDB problem -- not a data verdict).
+  if grep -qa 'Schema has been checked successfully' "$OUT/check.log" && \
+     ! grep -qa 'FINISHED FAILED' "$OUT/check.log"; then CHECK_OK=1; CHECK_STATE=PASS
+  elif grep -qa 'Check consistency' "$OUT/check.log"; then CHECK_STATE=FAIL
+  else CHECK_STATE=ERROR; fi
+  echo "[hdb] consistency check $CHECK_STATE (see check.log)"
+fi
+
 # --- Result + correctness scan
 NOPM=$(grep -aoE '[0-9]+ NOPM' "$OUT/run.log" | tail -1)
 TPM=$(grep -aoE '[0-9]+ (MySQL )?TPM' "$OUT/run.log" | tail -1)
@@ -284,6 +301,7 @@ CONFLICTS=$(grep -aciE '1213|1205| 1180|deadlock|Lock wait timeout' "$OUT/run.lo
   echo
   echo "schema build      : $([ $BUILD_OK = 1 ] && echo COMPLETED || echo FAILED)"
   echo "reverse-ref probe : ${PROBE_STATE}"
+  echo "consistency check : $CHECK_STATE (TPC-C conditions 1-4)"
   echo "handler-unsupported errors in run.log : $HANDLER_ERR  (must be 0)"
   echo "expected OCC conflict lines           : $CONFLICTS  (informational)"
   echo "throughput: ${NOPM:-n/a} / ${TPM:-n/a}"
@@ -294,8 +312,12 @@ CONFLICTS=$(grep -aciE '1213|1205| 1180|deadlock|Lock wait timeout' "$OUT/run.lo
     echo "verdict: FAIL -- reverse-ref probe failed: rows exist but the reverse/OSTAT path errored or skipped them (see reverse_ref_probe.out). This IS the regression guard."
   elif [ "$HANDLER_ERR" -ne 0 ]; then
     echo "verdict: FAIL -- handler-unsupported error during TPC-C run (see run.log)"
+  elif [ "$CHECK_STATE" = FAIL ]; then
+    echo "verdict: FAIL -- data after the run breaks a TPC-C consistency condition (see check.log)"
+  elif [ "$CHECK_STATE" != PASS ]; then
+    echo "verdict: FAIL -- the consistency check could not run (see check.log); not a data verdict"
   elif [ "$PROBE_STATE" = PASS ] && [ -n "$NOPM" ]; then
-    echo "verdict: PASS -- schema built on TidesDB, reverse-ref/OSTAT works, TPC-C mix ran with no handler-unsupported errors (${NOPM})"
+    echo "verdict: PASS -- schema built on TidesDB, reverse-ref/OSTAT works, TPC-C mix ran with no handler-unsupported errors and left consistent data (${NOPM})"
   elif [ "$PROBE_STATE" = INCONCLUSIVE ]; then
     echo "verdict: INCONCLUSIVE -- build OK and zero handler-unsupported errors, but orders(w1,d1) read back empty after the settle window so the reverse path could not be exercised. This is a TidesDB read-visibility/OCC property at this scale, NOT a reverse-ref handler regression (contrast: PASS at lower concurrency)."
   else

@@ -20,11 +20,10 @@
 #       (those need a manual plugin code update before this script can finish).
 #    4. Bump all source version refs (3 Dockerfiles + 2 scripts + 3 bench
 #       scripts + README).
-#    5. Rebuild images (mysql + mwbench in parallel; mtr after mysql for
-#       cache reuse). Apply the carried mwbench harness patch.
-#    6. Run the validation gates: MTR (61/61), mwbench integrity (deletes
-#       on, 0/0/0/0), HammerDB SIGKILL recovery, HammerDB WARE=100
-#       throughput. BAIL on any failure.
+#    5. Rebuild images (mysql, then mtr for cache reuse).
+#    6. Run the validation gates: MTR, HammerDB SIGKILL recovery and
+#       HammerDB WARE=100 throughput, each HammerDB run followed by the TPC-C
+#       consistency check (checkschema). BAIL on any failure.
 #    7. Generate docs/v<engine>-validation-report.md from the captured
 #       results.
 #    8. Update CHANGELOG.md (insert a new section) and KNOWN-ISSUES.md
@@ -186,9 +185,9 @@ header_diff_check() {
 bump_refs() {
     log "bumping version refs $OLD_TIDESDB_VERSION -> $TIDESDB_VERSION"
     local files=(
-        docker/Dockerfile.mysql docker/Dockerfile.mtr docker/Dockerfile.mwbench
+        docker/Dockerfile.mysql docker/Dockerfile.mtr
         scripts/setup-workspace.sh scripts/package-rpm.sh
-        bench/mwbench/run-mwbench.sh bench/hammerdb/run-all.sh bench/hammerdb/compare-frontends.sh
+        bench/hammerdb/run-all.sh bench/hammerdb/compare-frontends.sh
         README.md
     )
     for f in "${files[@]}"; do
@@ -204,28 +203,18 @@ bump_refs() {
             -e 's|UNPATCHED as of $OLD_TIDESDB_VERSION|UNPATCHED as of $TIDESDB_VERSION|g' \
             -e 's|bundled TidesDB ($OLD_TIDESDB_VERSION,|bundled TidesDB ($TIDESDB_VERSION,|g' \
             -e 's|storage engine (TidesDB $OLD_TIDESDB_VERSION|storage engine (TidesDB $TIDESDB_VERSION|g' \
-            -e 's|tidesdb/mwbench:$OLD_TIDESDB_BARE|tidesdb/mwbench:$NEW_TIDESDB_BARE|g' \
             $REPO/$f"
     done
 }
 
 # ---- 5. build images -------------------------------------------------------
 build_images() {
-    log "building images (mysql + mwbench in parallel; mtr after mysql)"
+    log "building images (mysql, then mtr)"
     cd "$REPO"
-    # mysql + mwbench in parallel
-    ( DOCKER_BUILDKIT=0 sgd build -f docker/Dockerfile.mysql -t tidesdb/mysql:9.7 . \
-        > "$LOG_DIR/build-mysql.log" 2>&1 ) &
-    local mysql_pid=$!
-    ( DOCKER_BUILDKIT=0 sgd build -f docker/Dockerfile.mwbench -t "tidesdb/mwbench:$NEW_TIDESDB_BARE" . \
-        > "$LOG_DIR/build-mwbench.log" 2>&1 ) &
-    local mwbench_pid=$!
-    log "  waiting for tidesdb/mysql:9.7 build (pid $mysql_pid)..."
-    wait $mysql_pid || die "mysql image build failed (see $LOG_DIR/build-mysql.log)"
+    log "  building tidesdb/mysql:9.7..."
+    DOCKER_BUILDKIT=0 sgd build -f docker/Dockerfile.mysql -t tidesdb/mysql:9.7 . \
+        > "$LOG_DIR/build-mysql.log" 2>&1 || die "mysql image build failed (see $LOG_DIR/build-mysql.log)"
     log "  tidesdb/mysql:9.7 OK"
-    log "  waiting for tidesdb/mwbench:$NEW_TIDESDB_BARE build (pid $mwbench_pid)..."
-    wait $mwbench_pid || die "mwbench image build failed (see $LOG_DIR/build-mwbench.log)"
-    log "  tidesdb/mwbench:$NEW_TIDESDB_BARE OK"
     # mtr reuses mysql cache
     log "  building tidesdb/mysql-mtr:9.7..."
     DOCKER_BUILDKIT=0 sgd build -f docker/Dockerfile.mtr -t tidesdb/mysql-mtr:9.7 . \
@@ -235,7 +224,7 @@ build_images() {
 
 # ---- 6. validation gates ---------------------------------------------------
 validate_mtr() {
-    log "gate 1/4: MTR --suite=tidesdb"
+    log "gate 1/3: MTR --suite=tidesdb"
     sgd run --rm tidesdb/mysql-mtr:9.7 bash -lc \
         'cd /build/mysql-server/build/mysql-test && ./mtr --suite=tidesdb --force --max-test-fail=0' \
         > "$LOG_DIR/mtr.log" 2>&1 || die "MTR returned non-zero"
@@ -244,31 +233,20 @@ validate_mtr() {
     log "  PASS: $MTR_RESULT"
 }
 
-validate_mwbench() {
-    log "gate 2/4: mwbench integrity (8 GiB, deletes on)"
-    IMG="tidesdb/mwbench:$NEW_TIDESDB_BARE" bash "$REPO/bench/mwbench/run-mwbench.sh" \
-        > "$LOG_DIR/mwbench.log" 2>&1
-    if ! grep -qE 'point_misses=0 +seek_misses=0 +range_misses=0 +mismatches=0' "$LOG_DIR/mwbench.log"; then
-        die "mwbench gate FAILED -- inspect $LOG_DIR/mwbench.log"
-    fi
-    MWBENCH_LINE=$(grep -E 'point_misses=' "$LOG_DIR/mwbench.log" | tail -1)
-    log "  PASS: $MWBENCH_LINE"
-}
-
 validate_recovery() {
-    log "gate 3/4: HammerDB SIGKILL recovery"
+    log "gate 2/3: HammerDB SIGKILL recovery + TPC-C consistency check"
     bash "$REPO/bench/hammerdb/recovery-test.sh" > "$LOG_DIR/recovery.log" 2>&1
     grep -q "verdict: PASS" "$LOG_DIR/recovery.log" || die "recovery gate FAILED -- inspect $LOG_DIR/recovery.log"
-    log "  PASS: WAL durably recovered all committed work after SIGKILL"
+    log "  PASS: WAL durably recovered all committed work after SIGKILL, and it is consistent"
 }
 
 validate_throughput() {
     if [ "$SKIP_THROUGHPUT" = "1" ]; then
-        log "gate 4/4: HammerDB WARE=100 throughput  --  SKIPPED (--skip-throughput)"
+        log "gate 3/3: HammerDB WARE=100 throughput  --  SKIPPED (--skip-throughput)"
         THROUGHPUT_LINE="skipped"
         return 0
     fi
-    log "gate 4/4: HammerDB WARE=100 throughput (~30-40 min)"
+    log "gate 3/3: HammerDB WARE=100 throughput + TPC-C consistency check (~30-40 min)"
     bash "$REPO/bench/hammerdb/run-throughput.sh" > "$LOG_DIR/throughput.log" 2>&1
     grep -q "verdict: PASS" "$LOG_DIR/throughput.log" || die "throughput gate FAILED -- inspect $LOG_DIR/throughput.log"
     THROUGHPUT_LINE=$(grep -E 'throughput: [0-9]+' "$LOG_DIR/throughput.log" | tail -1)
@@ -300,21 +278,13 @@ $MTR_RESULT
 
 **PASS.** Full log: \`$(basename "$LOG_DIR")/mtr.log\`.
 
-## Test 2 — mwbench engine-integrity gate
+## Test 2 — HammerDB SIGKILL crash-recovery gate
 
-\`\`\`
-$MWBENCH_LINE
-\`\`\`
-
-**PASS.** Deletes enabled, full tombstone + compaction coverage. The carried
-mwbench harness patch applied cleanly. Full log: \`$(basename "$LOG_DIR")/mwbench.log\`.
-
-## Test 3 — HammerDB SIGKILL crash-recovery gate
-
-**PASS** — WAL durably recovered all committed work after SIGKILL.
+**PASS** — WAL durably recovered all committed work after SIGKILL, and the
+recovered data passes the TPC-C consistency check (HammerDB \`checkschema\`).
 Full log: \`$(basename "$LOG_DIR")/recovery.log\`.
 
-## Test 4 — HammerDB WARE=100 throughput
+## Test 3 — HammerDB WARE=100 throughput (followed by the TPC-C consistency check)
 
 EOF
     if [ "$SKIP_THROUGHPUT" = "1" ]; then
@@ -359,7 +329,7 @@ Upstream release notes ($TIDESDB_VERSION):
 
 $body
 
-Gated on a full re-run of the validation suite — MTR, mwbench integrity, HammerDB SIGKILL recovery, and HammerDB WARE=100 throughput. See [$rpt_rel]($rpt_rel).
+Gated on a full re-run of the validation suite — MTR, HammerDB SIGKILL recovery, and HammerDB WARE=100 throughput, each HammerDB run followed by the TPC-C consistency check. See [$rpt_rel]($rpt_rel).
 EOF
 }
 
@@ -377,9 +347,9 @@ update_known_issues() {
 commit_and_tag() {
     cd "$REPO"
     log "committing engine bump"
-    run "git add docker/Dockerfile.mysql docker/Dockerfile.mtr docker/Dockerfile.mwbench \
+    run "git add docker/Dockerfile.mysql docker/Dockerfile.mtr \
         scripts/setup-workspace.sh scripts/package-rpm.sh \
-        bench/mwbench/run-mwbench.sh bench/hammerdb/run-all.sh bench/hammerdb/compare-frontends.sh \
+        bench/hammerdb/run-all.sh bench/hammerdb/compare-frontends.sh \
         README.md"
     run "git commit -q -m 'fix: bump bundled TidesDB engine to $TIDESDB_VERSION' \
         -m 'Automated bump $OLD_TIDESDB_VERSION -> $TIDESDB_VERSION via scripts/release-upstream-bump.sh. Engine continues to ship unpatched; no plugin code changes required (verified no new public enums or error codes in tidesdb.h).'"
@@ -404,7 +374,6 @@ header_diff_check
 bump_refs
 build_images
 validate_mtr
-validate_mwbench
 validate_recovery
 validate_throughput
 write_validation_report
