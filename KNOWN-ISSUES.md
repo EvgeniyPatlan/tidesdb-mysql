@@ -3,18 +3,59 @@
 This document tracks defects we've confirmed in the bundled TidesDB engine
 that affect `tidesdb-mysql` users.
 
-## Current: bundled on TidesDB v10.0.1 — one patch carried, one issue open
+## Current: bundled on TidesDB v10.2.1 — no patches carried, one issue open
 
-The engine is pinned to **TidesDB v10.0.1** and we carry **one** patch,
-`docker/patches/tidesdb/0001-reservation-retirement-floor.patch`. It is applied
-by both `docker/Dockerfile.mysql` and `scripts/setup-workspace.sh`, so a local
-build and the shipped image run the same engine.
+As of release **v0.6.0** the engine is pinned to **TidesDB v10.2.1**, unpatched.
+The v0.5.0 patch and the bulk-loader issue below are both resolved by the
+engine's move from a fingerprint reservation table to exact per-key claims in
+v10.1.0. Their write-ups are kept as a record.
 
-One issue is **open and unfixed**: concurrent bulk loaders take false conflicts
-and fail. It is the unpatched half of the same reservation-collision behaviour,
-it needs a design change upstream, and it is written up below.
+One issue is **open**: once the live SSTable count passes
+`tidesdb_max_open_sstables`, reads and compaction stall.
 
-### `0001-reservation-retirement-floor.patch` — conflict-free commits refused
+### OPEN: SSTables beyond the open-file budget stall reads and compaction
+
+**Severity:** high when hit; throughput collapses to near zero and does not
+recover by itself. **Status:** upstream,
+[tidesdb/tidesdb#708](https://github.com/tidesdb/tidesdb/issues/708); mitigated
+plugin-side by a larger default budget. Reported as
+[#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12).
+
+**Symptom.** Throughput drops to a few transactions per second and stays there.
+Clients see `ER_LOCK_WAIT_TIMEOUT` (1205) on plain reads; the SSTable count
+stops falling because compaction jobs keep failing and being re-planned.
+
+**Mechanism.** Every SSTable, value-log and WAL file a reader or a compaction
+job opens goes through one budget of file descriptors,
+`tidesdb_max_open_sstables`. A compaction job opens all of its inputs and holds
+them; if one input cannot get a slot within about 50 ms, the whole job fails
+with `TDB_ERR_IO` and is planned again. Once the live SSTable count is well
+above the budget, jobs keep failing, SSTables are not merged away, and readers
+wait on the same budget until they time out.
+
+**Measured** (sysbench `oltp_read_write`, 16 tables x 1M rows, 64 threads,
+binary log on, about 950 SSTables, 10 minutes each):
+
+| budget | throughput | lock-wait timeouts |
+|---|---|---|
+| 256 (the v0.5.0 default) | 0.84 tps | 12,693 |
+| 4096 (the v0.6.0 default) | kept running | 0 |
+
+v10.2.1 behaves the same at 256 (0.91 tps).
+
+**Mitigation.** v0.6.0 raises the default to 4096 (still reduced to fit
+`open_files_limit`). Keep the budget above the SSTable count you expect, and
+raise `open_files_limit` to match: for example
+`tidesdb_max_open_sstables=16384` with `open_files_limit=65535`. Watch the
+count with `find <datadir>/.tidesdb -name '*.klog' | wc -l`.
+
+### RESOLVED (retired in v0.6.0): `0001-reservation-retirement-floor.patch` — conflict-free commits refused
+
+**Status:** the code this patched no longer exists; TidesDB v10.1.0 replaced
+the reservation table with exact per-key claims. The patch is kept as
+`docker/patches/tidesdb/0001-reservation-retirement-floor.patch.disabled`.
+`tidesdb_write_pressure`, which failed on the unpatched v10.0.1 engine, passes
+on unpatched v10.2.1.
 
 **Severity:** high — aborts transactions that have no conflict, on workloads
 with no concurrency at all.
@@ -51,7 +92,12 @@ where it was.
 
 Sent upstream; drop the patch once it lands.
 
-### OPEN: concurrent bulk loaders take false conflicts and fail
+### RESOLVED in v0.6.0 (TidesDB v10.2.1): concurrent bulk loaders took false conflicts and failed
+
+**Status:** gone with the per-key claims of TidesDB v10.1.0. The reproducer
+below (a HammerDB TPROC-C build, 10 warehouses, 4 loaders), which hung at about
+40% every time on v0.5.0, completes on v0.6.0 with no `bulk mid-commit` warning
+and no conflict. The original write-up follows.
 
 **Severity:** high for multi-threaded bulk loading; no effect on ordinary OLTP.
 **Status:** upstream design limitation. Our patch above fixes one half of it;
@@ -200,7 +246,7 @@ Handled plugin-side (see [CHANGELOG.md](CHANGELOG.md)):
   validation; the plugin's `default_l0_queue_stall_threshold` default was
   lowered 20 -> 10 to match upstream now that this is the gating surface.
 
-## Known limitations (carried into v0.5.0)
+## Known limitations (carried into v0.6.0)
 
 These are atomic-DDL participation limitations. They are not engine bugs — they are deliberate scope boundaries of the v0.4.0 contract, tracked here so operators know what to expect. Full write-up: [docs/v0.4.0-validation-report.md](docs/v0.4.0-validation-report.md) (*Known limitations*).
 
