@@ -1844,18 +1844,16 @@ static const int tdb_sync_mode_map[] = {TDB_SYNC_NONE, TDB_SYNC_INTERVAL, TDB_SY
 static tidesdb_isolation_level_t resolve_effective_isolation(THD *thd,
                                                              tidesdb_isolation_level_t table_iso)
 {
-    /* Pessimistic locking serialises every writer through the row-lock
-       manager at the SQL layer, so TidesDB's commit-time conflict
-       detection is not just unnecessary but actively harmful: it sees
-       every committed write since txn start as a "conflict candidate"
-       even when our SQL-layer locks already guaranteed the write was
-       safe. TidesDB's READ_COMMITTED has no conflict detection, which
-       is exactly what we want -- mirrors how InnoDB's pessimistic-lock
-       path runs without OCC validation. Without this, the
-       tidesdb_pessimistic_insert_lock pattern (conA holds row lock on
-       i=3 while conB autocommit-deletes i=4 then blocks on i=3)
-       false-positives on conA's COMMIT because conB's i=4 commit
-       advances the global commit sequence. */
+    /* With pessimistic locking, reads run at READ_COMMITTED: a locking read
+       waits for the row lock and must then see the holder's committed
+       version. Writes do not stay here -- tdb_statement_isolation raises any
+       writing statement to SNAPSHOT, because the row locks cover only
+       primary-key lookups and INSERT with a user primary key, and a write
+       through a secondary index or a scan at READ_COMMITTED silently lost
+       updates (#24). On TidesDB 10.1+ SNAPSHOT claims exact keys, so it no
+       longer reports the false conflicts this mapping was first added for;
+       after a contended lock, tdb_refresh_after_lock_wait gives a transaction
+       that has not written yet a fresh snapshot. */
     if (srv_pessimistic_locking)
         return TDB_ISOLATION_READ_COMMITTED;
 
@@ -1992,6 +1990,30 @@ TidesDB_share::~TidesDB_share()
   The txn lives for the entire BEGIN...COMMIT block (or single auto-commit
   statement).  All handler objects on the same connection share it.
 */
+/* Start trx->txn again at `iso` (a fresh snapshot), keeping the same handle so
+   stmt_txn / scan_txn stay valid. A failed reset may leave the handle without
+   an inner transaction, so fall back to free + begin, as the needs_reset path
+   does. Returns false only if no transaction could be begun. */
+static bool tdb_trx_restart(tidesdb_trx_t *trx, tidesdb_isolation_level_t iso)
+{
+    if (tidesdb_txn_reset(trx->txn, iso) != TDB_SUCCESS)
+    {
+        tidesdb_txn_t *old = trx->txn;
+        tidesdb_txn_free(old);
+        trx->txn = NULL;
+        const bool ok =
+            tidesdb_txn_begin_with_isolation(tdb_get_engine(), iso, &trx->txn) == TDB_SUCCESS;
+        if (!ok) trx->txn = NULL;
+        /* Handlers already in this statement hold the freed handle. */
+        ha_tidesdb::stmt_repoint(trx, old, trx->txn);
+        if (!ok) return false;
+    }
+    trx->isolation_level = iso;
+    trx->has_savepoint = false;
+    trx->txn_generation++;
+    return true;
+}
+
 static tidesdb_trx_t *get_or_create_trx(THD *thd, handlerton *hton, tidesdb_isolation_level_t iso)
 {
     tidesdb_trx_t *trx = (tidesdb_trx_t *)thd_get_ha_data(thd, hton);
@@ -2006,6 +2028,7 @@ static tidesdb_trx_t *get_or_create_trx(THD *thd, handlerton *hton, tidesdb_isol
                 return NULL;
             }
             trx->dirty = false;
+            trx->has_savepoint = false;
             trx->isolation_level = iso;
             trx->txn_generation++;
         }
@@ -2039,8 +2062,20 @@ static tidesdb_trx_t *get_or_create_trx(THD *thd, handlerton *hton, tidesdb_isol
                 }
             }
             trx->needs_reset = false;
+            trx->has_savepoint = false;
             trx->isolation_level = iso;
             trx->txn_generation++;
+        }
+        else if (iso > trx->isolation_level && !trx->dirty && !trx->has_savepoint)
+        {
+            /* A transaction that has only read so far, now about to write
+               (see tdb_statement_isolation): start it again at the stronger
+               level. It holds no writes, and a READ COMMITTED transaction is
+               entitled to a fresh view per statement. Iterators from earlier
+               statements were freed at their end. A savepoint would not
+               survive the reset, so taking one upgrades the transaction first
+               (tidesdb_savepoint_set) and this branch never sees one. */
+            if (!tdb_trx_restart(trx, iso)) return NULL;
         }
         return trx;
     }
@@ -2095,8 +2130,19 @@ static int tidesdb_savepoint_set(handlerton *, THD *thd, void *sv)
     tidesdb_savepoint_t *sp = (tidesdb_savepoint_t *)sv;
     snprintf(sp->name, sizeof(sp->name), TIDESDB_SAVEPOINT_NAME_FMT, sv);
 
+    /* A savepoint means writes are coming, and the upgrade that a first write
+       would trigger (get_or_create_trx) resets the transaction, which would
+       drop the savepoint. Upgrade now, while that is still free. */
+    if (!trx->dirty && !trx->has_savepoint && trx->isolation_level < TDB_ISOLATION_SNAPSHOT &&
+        !tdb_trx_restart(trx, TDB_ISOLATION_SNAPSHOT))
+        return HA_ERR_OUT_OF_MEM;
+
     int rc = tidesdb_txn_savepoint(trx->txn, sp->name);
-    if (rc == TDB_SUCCESS) return 0;
+    if (rc == TDB_SUCCESS)
+    {
+        trx->has_savepoint = true;
+        return 0;
+    }
     return tdb_rc_to_ha(rc, "savepoint_set");
 }
 
@@ -2210,6 +2256,7 @@ static bool tdb_trx_txn_state(const tidesdb_trx_t *trx, tidesdb_txn_state_t *out
   that can be wrong.
 */
 static void tdb_xa_tc_forget_thd(THD *thd); /* XA prepared-in-TC marker, defined below */
+static int tdb_refresh_after_lock_wait(tidesdb_trx_t *trx); /* defined below */
 static void tdb_trx_clear_xa_tables(tidesdb_trx_t *trx);   /* defined below */
 
 static int tidesdb_prepare(handlerton *, THD *thd, bool all)
@@ -6046,16 +6093,8 @@ int ha_tidesdb::write_row(uchar *buf)
             DBUG_RETURN(erc);
         }
     }
-    tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-
     /* We use cached pointers from external_lock to avoid per-row overhead. */
     tidesdb_trx_t *trx = cached_trx_;
-    if (trx)
-    {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
-    }
 
     /* We acquire pessimistic row lock for INSERT when pessimistic_locking=ON.
        Without this, INSERT bypasses locks held by SELECT ... FOR UPDATE,
@@ -6065,12 +6104,25 @@ int ha_tidesdb::write_row(uchar *buf)
        format used by index_read_map() for lock acquisition. */
     if (unlikely(srv_pessimistic_locking) && share->has_user_pk && trx)
     {
-        int lrc = row_lock_acquire(trx, pk, pk_len, cached_thd_);
+        bool contended = false;
+        int lrc = row_lock_acquire(trx, pk, pk_len, cached_thd_, &contended);
+        if (!lrc && contended) lrc = tdb_refresh_after_lock_wait(trx);
         if (lrc)
         {
             tmp_restore_column_map(table->read_set, old_map);
             DBUG_RETURN(lrc);
         }
+    }
+
+    /* Marked dirty only after the row lock: a refresh after a contended lock
+       is allowed only while the transaction holds no writes. The refresh may
+       also restart the transaction, so read the handle afterwards. */
+    tidesdb_txn_t *txn = stmt_txn;
+    stmt_txn_dirty = true;
+    if (trx)
+    {
+        trx->dirty = true;
+        trx->stmt_was_dirty = true;
     }
 
     /* We cache THDVAR lookups once per statement. */
@@ -6687,7 +6739,9 @@ int ha_tidesdb::index_read_map(uchar *buf, const uchar *key, key_part_map keypar
                     tidesdb_trx_t *trx = cached_trx_;
                     if (trx)
                     {
-                        int lrc = row_lock_acquire(trx, comp_key, comp_len, cached_thd_);
+                        bool contended = false;
+                        int lrc = row_lock_acquire(trx, comp_key, comp_len, cached_thd_, &contended);
+                        if (!lrc && contended) lrc = tdb_refresh_after_lock_wait(trx);
                         if (lrc) DBUG_RETURN(lrc);
                     }
                 }
@@ -8062,7 +8116,9 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
         return tdb_rc_to_ha(crc, "bulk mid-commit");
     }
 
-    int rrc = tidesdb_txn_reset(trx->txn, TDB_ISOLATION_READ_COMMITTED);
+    /* Keep the statement's level: a later batch needs the same write-write
+       conflict detection as the first (see tdb_statement_isolation). */
+    int rrc = tidesdb_txn_reset(trx->txn, trx->isolation_level);
     if (rrc != TDB_SUCCESS)
     {
         sql_print_warning(
@@ -8072,7 +8128,7 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
         tidesdb_txn_free(trx->txn);
         trx->txn = NULL;
         int rc =
-            tidesdb_txn_begin_with_isolation(tdb_get_engine(), TDB_ISOLATION_READ_COMMITTED, &trx->txn);
+            tidesdb_txn_begin_with_isolation(tdb_get_engine(), trx->isolation_level, &trx->txn);
         if (rc != TDB_SUCCESS)
         {
             /* No transaction to resume on; clear what pointed at the freed
@@ -9803,6 +9859,66 @@ int ha_tidesdb::extra(enum ha_extra_function operation)
   all handler objects on this connection).  The txn spans the entire
   BEGIN...COMMIT block, not just one statement.
 */
+/* After waiting for a row lock, the holder may have committed a newer version
+   of the row than our snapshot can see; reading the old one and writing over
+   it would be a write-write conflict at commit. While the transaction has
+   written nothing, start it again for a fresh snapshot, so a contended row
+   lock behaves like InnoDB's (wait, then see the committed row) instead of
+   failing with a conflict. Once it holds writes, the conflict check decides. */
+void ha_tidesdb::stmt_repoint(tidesdb_trx_t *trx, tidesdb_txn_t *from, tidesdb_txn_t *to)
+{
+    for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)
+    {
+        if (h->stmt_txn == from) h->stmt_txn = to;
+        if (h->scan_txn == from) h->scan_txn = to;
+    }
+}
+
+bool ha_tidesdb::stmt_iterators_open(tidesdb_trx_t *trx)
+{
+    for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)
+        if (h->scan_iter || h->dup_iter_count_ > 0) return true;
+    return false;
+}
+
+static int tdb_refresh_after_lock_wait(tidesdb_trx_t *trx)
+{
+    /* A reset detaches the transaction's iterators; a statement still
+       scanning with one (a join, a multi-row UPDATE) keeps its snapshot, and
+       the commit-time conflict check covers it. */
+    if (!trx || !trx->txn || trx->dirty || trx->has_savepoint ||
+        ha_tidesdb::stmt_iterators_open(trx))
+        return 0;
+    return tdb_trx_restart(trx, trx->isolation_level) ? 0 : HA_ERR_OUT_OF_MEM;
+}
+
+/* The engine isolation level for one statement.
+
+   A statement that writes must run at SNAPSHOT or above. Engine
+   READ_COMMITTED validates nothing at commit, so two read-modify-write
+   statements on the same row (UPDATE t SET v = v + 1 WHERE ...) from
+   different connections both read the old value and the second commit
+   silently overwrites the first: every statement reports success and the
+   update is gone (#24). At SNAPSHOT the engine claims each written key,
+   first committer wins, and the loser gets a retryable conflict error.
+   That holds for autocommit statements, for READ COMMITTED sessions and with
+   tidesdb_pessimistic_locking=ON, whose row locks cover only primary-key
+   lookups.
+
+   Statements that only read keep READ_COMMITTED at autocommit (nothing to
+   validate) and the session's level otherwise. DDL keeps READ_COMMITTED: it
+   runs under an exclusive metadata lock. */
+static tidesdb_isolation_level_t tdb_statement_isolation(THD *thd, bool is_ddl, bool is_autocommit,
+                                                         bool writes,
+                                                         tidesdb_isolation_level_t table_iso)
+{
+    if (is_ddl) return TDB_ISOLATION_READ_COMMITTED;
+    tidesdb_isolation_level_t iso =
+        is_autocommit ? TDB_ISOLATION_READ_COMMITTED : resolve_effective_isolation(thd, table_iso);
+    if (writes && iso < TDB_ISOLATION_SNAPSHOT) iso = TDB_ISOLATION_SNAPSHOT;
+    return iso;
+}
+
 int ha_tidesdb::ensure_stmt_txn()
 {
     if (stmt_txn) return 0;
@@ -9835,18 +9951,9 @@ int ha_tidesdb::ensure_stmt_txn()
         (sql_cmd == SQLCOM_ALTER_TABLE || sql_cmd == SQLCOM_CREATE_INDEX ||
          sql_cmd == SQLCOM_DROP_INDEX || sql_cmd == SQLCOM_TRUNCATE || sql_cmd == SQLCOM_OPTIMIZE ||
          sql_cmd == SQLCOM_CREATE_TABLE || sql_cmd == SQLCOM_DROP_TABLE);
-    tidesdb_isolation_level_t effective_iso;
-    if (is_ddl || is_autocommit)
-        effective_iso = TDB_ISOLATION_READ_COMMITTED;
-    else if (unlikely(srv_pessimistic_locking))
-        /* When pessimistic row locks are active, the locks already serialize
-           access to hot rows.  Use READ_COMMITTED to skip the library's
-           write-write conflict tracking at commit time -- the lock manager
-           prevents the conflicts that tracking would detect. */
-        effective_iso = TDB_ISOLATION_READ_COMMITTED;
-    else
-        effective_iso = resolve_effective_isolation(
-            thd, share ? share->isolation_level : TDB_ISOLATION_SNAPSHOT);
+    const tidesdb_isolation_level_t effective_iso = tdb_statement_isolation(
+        thd, is_ddl, is_autocommit, stmt_has_write_lock_,
+        share ? share->isolation_level : TDB_ISOLATION_SNAPSHOT);
     tidesdb_trx_t *trx = get_or_create_trx(thd, ht, effective_iso);
     if (!trx) return HA_ERR_OUT_OF_MEM;
 
@@ -9927,12 +10034,9 @@ int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
     cached_is_autocommit_ = is_autocommit;
     cached_stmt_shape_valid_ = true;
 
-    tidesdb_isolation_level_t effective_iso;
-    if (is_ddl || is_autocommit)
-        effective_iso = TDB_ISOLATION_READ_COMMITTED;
-    else
-        effective_iso = resolve_effective_isolation(
-            thd, share ? share->isolation_level : TDB_ISOLATION_SNAPSHOT);
+    const tidesdb_isolation_level_t effective_iso = tdb_statement_isolation(
+        thd, is_ddl, is_autocommit, write_lock,
+        share ? share->isolation_level : TDB_ISOLATION_SNAPSHOT);
     tidesdb_trx_t *trx = get_or_create_trx(thd, ht, effective_iso);
     if (!trx) return HA_ERR_OUT_OF_MEM;
 

@@ -1,0 +1,91 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# Issue #24: autocommit statements and READ COMMITTED transactions ran at the
+# engine's READ_COMMITTED, which validates nothing at commit. Two
+# read-modify-write updates of one row from different connections both read
+# the old value; the second commit silently overwrote the first, and both
+# reported success. A writing statement now runs at SNAPSHOT: the loser gets a
+# conflict error instead of losing an update.
+#
+CREATE TABLE c (id INT PRIMARY KEY, k INT, v INT, KEY (k)) ENGINE=TIDESDB;
+INSERT INTO c VALUES (1, 1, 0), (2, 2, 0);
+
+--connect (c1,localhost,root,,)
+--connect (c2,localhost,root,,)
+
+--echo # READ COMMITTED transaction vs an autocommit update of the same row
+--connection c1
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT v FROM c WHERE id = 1;
+UPDATE c SET v = v + 1 WHERE id = 1;
+--connection c2
+UPDATE c SET v = v + 1 WHERE id = 1;
+--connection c1
+--error ER_ERROR_DURING_COMMIT,ER_LOCK_DEADLOCK
+COMMIT;
+--connection default
+--echo # one increment, and the other one was refused, not lost
+SELECT v FROM c WHERE id = 1;
+
+--echo # the same through a secondary index, both autocommit-shaped
+--connection c1
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+SET autocommit = 0;
+UPDATE c SET v = v + 10 WHERE k = 2;
+--connection c2
+UPDATE c SET v = v + 10 WHERE k = 2;
+--connection c1
+--error ER_ERROR_DURING_COMMIT,ER_LOCK_DEADLOCK
+COMMIT;
+SET autocommit = 1;
+--connection default
+SELECT v FROM c WHERE id = 2;
+
+--echo # a READ COMMITTED transaction that has only read is upgraded at its
+--echo # first write, and still commits when nothing conflicts
+--connection c1
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT COUNT(*) FROM c;
+UPDATE c SET v = v + 100 WHERE id = 1;
+COMMIT;
+--connection default
+SELECT v FROM c WHERE id = 1;
+
+--echo # a savepoint taken before the first write survives the upgrade
+--connection c1
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT COUNT(*) FROM c;
+SAVEPOINT a;
+UPDATE c SET v = v + 1000 WHERE id = 2;
+ROLLBACK TO SAVEPOINT a;
+UPDATE c SET v = v + 1 WHERE id = 2;
+COMMIT;
+--connection default
+SELECT v FROM c WHERE id = 2;
+
+--echo # pessimistic locking: a contended primary-key update waits, then sees
+--echo # the committed row and succeeds -- no conflict error, nothing lost
+SET @save_pess = @@global.tidesdb_pessimistic_locking;
+SET GLOBAL tidesdb_pessimistic_locking = ON;
+--connection c1
+BEGIN;
+UPDATE c SET v = v + 1 WHERE id = 1;
+--connection c2
+--send UPDATE c SET v = v + 1 WHERE id = 1
+--connection default
+let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'UPDATE c SET v = v + 1 WHERE id = 1%' AND state <> '';
+--source include/wait_condition.inc
+--connection c1
+COMMIT;
+--connection c2
+--reap
+--connection default
+SELECT v FROM c WHERE id = 1;
+SET GLOBAL tidesdb_pessimistic_locking = @save_pess;
+
+--disconnect c1
+--disconnect c2
+DROP TABLE c;

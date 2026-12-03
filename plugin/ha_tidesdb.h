@@ -561,6 +561,7 @@ struct tidesdb_trx_t
     bool stmt_savepoint_active; /* true while a "stmt" savepoint exists */
     bool stmt_was_dirty;        /* true if current stmt had writes */
     bool needs_reset;           /* true after commit/rollback; cleared after txn_reset */
+    bool has_savepoint;         /* a user SAVEPOINT exists; the txn must not be reset */
     tidesdb_isolation_level_t isolation_level; /* from first table opened */
     uint64_t txn_generation; /* monotonic counter; incremented each time a new txn is created */
 
@@ -641,6 +642,10 @@ class ha_tidesdb : public handler
   public:
     /* Detach every handler from trx->stmt_handlers, before trx is freed. */
     static void stmt_forget_all(tidesdb_trx_t *trx);
+    /* True if any handler in trx's current statement holds an iterator. */
+    static bool stmt_iterators_open(tidesdb_trx_t *trx);
+    /* Point every handler in trx's statement from txn `from` to `to`. */
+    static void stmt_repoint(tidesdb_trx_t *trx, tidesdb_txn_t *from, tidesdb_txn_t *to);
 
   private:
     void scan_save_position();

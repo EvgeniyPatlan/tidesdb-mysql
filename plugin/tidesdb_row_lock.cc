@@ -135,8 +135,9 @@ bool tdb_lock_would_deadlock(tidesdb_trx_t *requestor, tdb_row_lock_t *target_lo
   and removes the data races that the old code had when traversing pointers
   in unrelated partitions.
 */
-int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd)
+int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, bool *contended)
 {
+    if (contended) *contended = false;
     if (!lock_partitions || !trx) return 0;
 
     uint part_idx = tdb_lock_part(key, len);
@@ -173,6 +174,7 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd)
     /* Owned by someone else -- publish our wait intent so concurrent deadlock
        walks that traverse through this trx can see what we're waiting on,
        then drop the mutex to run the walk without blocking our partition. */
+    if (contended) *contended = true;
     trx->waiting_on.store(lock, std::memory_order_release);
     mysql_mutex_unlock(&part->mutex);
 

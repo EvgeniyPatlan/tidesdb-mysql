@@ -49,6 +49,49 @@ raise `open_files_limit` to match: for example
 `tidesdb_max_open_sstables=16384` with `open_files_limit=65535`. Watch the
 count with `find <datadir>/.tidesdb -name '*.klog' | wc -l`.
 
+### Write conflicts are reported, not hidden: behaviour since the #24 fix
+
+Before the fix, autocommit statements and `READ COMMITTED` transactions ran at
+the engine's `READ_COMMITTED`, which checks nothing at commit. Concurrent
+read-modify-write updates of one row (`UPDATE t SET v = v + 1 ...`) then
+**silently lost updates**: every statement reported success, and up to 90% of
+the increments were gone
+([#24](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/24)).
+
+Every statement that writes now runs at `SNAPSHOT`, where the first committer
+wins. What that changes for clients:
+
+- **Contended writes fail with a retryable error instead of losing data.**
+  This applies to autocommit too. The error is 1180 (`Got error 149 - 'Lock
+  deadlock; Retry transaction' during COMMIT`) or 1213, the same as explicit
+  transactions already returned. Retry the statement or the transaction. The
+  server does not retry autocommit statements by itself.
+- **`READ COMMITTED` keeps the view it had at its first write.** A `READ
+  COMMITTED` transaction sees each newly committed change until it writes.
+  From its first write onwards (or its first `SAVEPOINT`), its later statements
+  read that write's snapshot and no longer see newer commits; InnoDB would show
+  them. Updating a row that another connection changed after that point fails
+  with a conflict rather than overwriting it.
+- **`tidesdb_pessimistic_locking=ON`.** An update that finds its row by
+  primary key waits for the row lock, then reads the committed row and
+  succeeds, as on InnoDB. Two cases can still return a conflict error:
+  - a transaction that has already written and then waits for a lock;
+  - writes through a secondary index or a scan.
+
+  The row locks cover only primary-key lookups and `INSERT` with a user
+  primary key.
+- **Tables with a FULLTEXT index:** every write updates one shared metadata
+  key, so concurrent writers to the same such table conflict with each other.
+  Before the fix those updates to the index statistics were silently lost.
+
+**Still open ([#25](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/25)):**
+two concurrent transactions that insert the same value into a `UNIQUE`
+secondary index under different primary keys both commit. The engine claims
+the index entry keys, which differ because each includes the primary key, so
+neither commit conflicts with the other. The table then holds the duplicate,
+an index lookup finds only one of the two rows, and `CHECK TABLE` still
+reports OK. This predates the #24 fix.
+
 ### RESOLVED (retired in v0.6.0): `0001-reservation-retirement-floor.patch` — conflict-free commits refused
 
 **Status:** the code this patched no longer exists; TidesDB v10.1.0 replaced
