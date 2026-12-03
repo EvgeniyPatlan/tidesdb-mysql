@@ -1,0 +1,66 @@
+CREATE TABLE c (id INT PRIMARY KEY, k INT, v INT, KEY (k)) ENGINE=TIDESDB;
+INSERT INTO c VALUES (1, 1, 0), (2, 2, 0);
+# READ COMMITTED transaction vs an autocommit update of the same row
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT v FROM c WHERE id = 1;
+v
+0
+UPDATE c SET v = v + 1 WHERE id = 1;
+UPDATE c SET v = v + 1 WHERE id = 1;
+COMMIT;
+Got one of the listed errors
+# one increment, and the other one was refused, not lost
+SELECT v FROM c WHERE id = 1;
+v
+1
+# the same through a secondary index, both autocommit-shaped
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+SET autocommit = 0;
+UPDATE c SET v = v + 10 WHERE k = 2;
+UPDATE c SET v = v + 10 WHERE k = 2;
+COMMIT;
+Got one of the listed errors
+SET autocommit = 1;
+SELECT v FROM c WHERE id = 2;
+v
+10
+# a READ COMMITTED transaction that has only read is upgraded at its
+# first write, and still commits when nothing conflicts
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT COUNT(*) FROM c;
+COUNT(*)
+2
+UPDATE c SET v = v + 100 WHERE id = 1;
+COMMIT;
+SELECT v FROM c WHERE id = 1;
+v
+101
+# a savepoint taken before the first write survives the upgrade
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT COUNT(*) FROM c;
+COUNT(*)
+2
+SAVEPOINT a;
+UPDATE c SET v = v + 1000 WHERE id = 2;
+ROLLBACK TO SAVEPOINT a;
+UPDATE c SET v = v + 1 WHERE id = 2;
+COMMIT;
+SELECT v FROM c WHERE id = 2;
+v
+11
+# pessimistic locking: a contended primary-key update waits, then sees
+# the committed row and succeeds -- no conflict error, nothing lost
+SET @save_pess = @@global.tidesdb_pessimistic_locking;
+SET GLOBAL tidesdb_pessimistic_locking = ON;
+BEGIN;
+UPDATE c SET v = v + 1 WHERE id = 1;
+UPDATE c SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT v FROM c WHERE id = 1;
+v
+103
+SET GLOBAL tidesdb_pessimistic_locking = @save_pess;
+DROP TABLE c;
