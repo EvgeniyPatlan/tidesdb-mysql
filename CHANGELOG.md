@@ -2,6 +2,64 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.1] — TidesDB 10.2.1
+
+**Upgrade if you write to the same rows from more than one connection.** v0.5.0
+and v0.6.0 could silently lose concurrent updates. A drop-in upgrade from
+v0.6.0: the engine and the on-disk format are unchanged.
+
+### Fixed
+
+- **Concurrent updates of one row were silently lost**
+  ([#24](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/24)). The
+  affected statements were read-modify-writes such as
+  `UPDATE t SET v = v + 1 WHERE id = 1`:
+  - under autocommit (the default);
+  - inside a `READ COMMITTED` transaction;
+  - with `tidesdb_pessimistic_locking=ON`, for any update that did not find
+    its row by primary key.
+
+  These ran at the engine's `READ_COMMITTED`, which validates nothing at
+  commit, so the second commit overwrote the first and both statements
+  reported success. 16 connections × 200 increments of one row left 333.
+  A HammerDB TPC-C run at `READ COMMITTED` lost 16–64% of its Payment
+  updates.
+
+  Every statement that writes now runs at `SNAPSHOT`, where the first
+  committer wins, and the other writer gets a retryable conflict error. With
+  `tidesdb_pessimistic_locking=ON`, an update by primary key waits for the
+  row lock, then reads the committed row and succeeds, as on InnoDB.
+
+### Changed
+
+- **Autocommit writes can now fail under contention** with error 1180 or
+  1213, as explicit transactions already did. Retry them: the server does not
+  retry autocommit statements by itself.
+- **A `READ COMMITTED` transaction reads the snapshot of its first write.**
+  From its first write (or its first `SAVEPOINT`) onwards, its later
+  statements no longer see newer commits.
+- **The release integrity gate** is now HammerDB's TPC-C consistency check
+  (`checkschema`). It runs after the crash-recovery and throughput gates. It
+  replaces mwbench, whose upstream repository no longer exists, and it is the
+  check that found #24.
+
+### Validation
+
+- MTR: 78/78 with binlog on and off, plus the ASAN job.
+- HammerDB crash-recovery and 100-warehouse throughput gates on the release
+  image: both PASS, and `checkschema` passes TPC-C conditions 1–4 after each.
+
+### Known issues
+
+- **Concurrent `INSERT`s can violate a `UNIQUE` secondary index**
+  ([#25](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/25)). Two
+  transactions inserting the same value under different primary keys both
+  commit. Not fixed in this release.
+- **Tables with a FULLTEXT index:** concurrent writers conflict on one shared
+  metadata key. Before 0.6.1 those updates were silently lost.
+- **SSTables beyond the open-file budget stall reads and compaction**
+  (tidesdb/tidesdb#708), as in 0.6.0.
+
 ## [0.6.0] — TidesDB 10.2.1
 
 **A drop-in upgrade from v0.5.0.** The on-disk format is unchanged: a v0.5.0
