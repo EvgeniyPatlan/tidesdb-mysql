@@ -4118,6 +4118,12 @@ static int tidesdb_hton_panic(handlerton *, enum ha_panic_function flag)
        tablespace ptr) BEFORE tidesdb_close. Idempotent vs the deinit path
        -- whichever fires first wins. */
     g_engine_ctx.reset();
+    /* The server calls panic before deinit, so free the parked prepared
+       transactions here, while the database is still open: in v10.1+ a txn
+       free leaves the engine's transaction registry, which tidesdb_close
+       destroys (ASAN: heap-use-after-free in tidesdb_txn_registry_remove).
+       Idempotent with the same call in deinit. */
+    tidesdb_release_indoubt();
     /* Take ownership atomically: any handler thread that loads after this
        point sees nullptr and short-circuits cleanly. We swap rather than
        load+store so no second caller can race us into a double-close. */
