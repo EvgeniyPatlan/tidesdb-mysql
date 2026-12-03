@@ -5,7 +5,7 @@ that affect `tidesdb-mysql` users.
 
 ## Current: bundled on TidesDB v10.2.1 — no patches carried, one issue open
 
-As of release **v0.6.0** the engine is pinned to **TidesDB v10.2.1**, unpatched.
+As of release **v0.6.1** the engine is pinned to **TidesDB v10.2.1**, unpatched.
 The v0.5.0 patch and the bulk-loader issue below are both resolved by the
 engine's move from a fingerprint reservation table to exact per-key claims in
 v10.1.0. Their write-ups are kept as a record.
