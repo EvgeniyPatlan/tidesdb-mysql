@@ -2,6 +2,80 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] — TidesDB 10.2.1
+
+**A drop-in upgrade from v0.5.0.** The on-disk format is unchanged: a v0.5.0
+data directory opens as-is, with identical row counts, checksums and index
+contents (checked with BLOBs, a secondary index, deletes and updates, followed
+by writes and a restart).
+
+Bundles **TidesDB v10.2.1**, unpatched. v10.1.0 replaced the reservation table
+behind the v0.5.0 patch with exact per-key claims, so the patch is retired; it
+is kept as `docker/patches/tidesdb/*.patch.disabled` for reference.
+
+### Changed
+
+- **`tidesdb_max_open_sstables` now defaults to 4096** (was 256), still reduced
+  to fit `open_files_limit`. Once the live SSTable count passes the budget,
+  readers time out waiting for a file slot (`ER_LOCK_WAIT_TIMEOUT`), compaction
+  jobs fail, and throughput collapses: sysbench `oltp_read_write`, 16 x 1M rows,
+  64 threads, about 950 SSTables, ran at 0.84 tps at 256 and kept running at
+  4096 (#12).
+- **TidesDB-only transactions commit in one phase inside prepare** when TidesDB
+  is the only engine that wrote. Mixed-engine transactions keep full two-phase
+  commit. This recovers the throughput the tc.log fix below would otherwise
+  cost with the binlog off.
+- **Scan iterators are no longer kept between statements.** Reusing one across
+  the read-only statements of a REPEATABLE READ transaction saved a merge-heap
+  build per statement, but the handler that held it can be picked up by another
+  connection between statements (see the v10.2.1 crash below).
+
+### Added
+
+- **Prepared XA transactions survive a restart or a crash.** `XA PREPARE`d
+  transactions used to be rolled back at startup. They now come back in
+  `XA RECOVER`, and their tables stay locked against DDL until they are
+  committed or rolled back.
+- **CI runs the MTR suite three ways** on every change to the plugin, the tests
+  or the MTR image: with the binary log on, with it off, and under
+  AddressSanitizer.
+
+### Fixed
+
+- **With the binary log off, every COMMIT hung after about 3,000 write
+  conflicts** (#11). Each commit-time conflict leaked one slot of the
+  transaction-coordinator log, and the server waits for a free slot.
+- **Multi-batch `DELETE`, `ALTER TABLE ... COPY`, `INSERT ... SELECT` and
+  `CREATE TABLE ... SELECT` stopped after the first 500 rows**, reporting
+  success. Example: on v0.5.0, `DELETE FROM t WHERE id % 10 = 0` on 50,000
+  rows removed 250 instead of 5,000.
+- **`DELETE` without `WHERE` ignored the transaction with the binary log off**:
+  the rows were gone even if the transaction rolled back.
+- **`UPDATE` of a BLOB, TEXT or JSON row read the old value from freed
+  memory.**
+- **In-place `ALTER TABLE` leaked its context on every statement.**
+- **Writes under `LOCK TABLES` failed** with an internal error.
+- **`XA COMMIT` after a detached `XA PREPARE` did not commit.**
+- **A server crash under concurrent load on TidesDB v10.2.1** (SIGSEGV in
+  `engine_iter_detach`). An iterator kept by a handler was freed by another
+  connection while its own transaction was being reset. Fixed before release;
+  no released version was affected.
+- **A use-after-free at shutdown with prepared XA transactions pending**: they
+  were freed after the engine had closed.
+- **The upstream header check always passed.** It read `src/tidesdb.h`, which
+  TidesDB 10 moved to `include/db.h`, and GitHub's compare API drops large
+  diffs, so every engine bump looked "safe".
+
+### Known issues
+
+- **SSTables beyond the open-file budget stall reads and compaction**
+  (upstream [tidesdb/tidesdb#708](https://github.com/tidesdb/tidesdb/issues/708)).
+  The new default of 4096 avoids it at the scale we measured; keep the budget
+  above the expected SSTable count. Details in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+- **Resolved:** concurrent bulk loaders no longer take false conflicts. A
+  4-loader HammerDB TPROC-C build that hung at about 40% on v0.5.0 completes
+  with no conflict.
+
 ## [0.5.0] — TidesDB 10
 
 ### Breaking
