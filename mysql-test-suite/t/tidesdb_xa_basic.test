@@ -11,6 +11,7 @@
 # XA PREPARE warns that TidesDB has no set_prepared_in_tc hook (how often
 # depends on whether the binlog is on); the warnings are hidden.
 #
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
 CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
 
 --echo # two-phase commit, then more work on the same session
@@ -111,7 +112,61 @@ SELECT * FROM t1 ORDER BY id;
 
 XA RECOVER;
 
-# Not covered: a transaction still prepared at shutdown is rolled back at the
-# next start. Keeping it needs set_prepared_in_tc / recover_prepared_in_tc,
-# which the plugin does not implement.
+--echo # prepared transactions survive a restart and a crash, and are decided after
+XA START 'x11';
+INSERT INTO t1 VALUES (11, 11);
+XA END 'x11';
+--disable_warnings
+XA PREPARE 'x11';
+--enable_warnings
+XA START 'x12';
+INSERT INTO t1 VALUES (12, 12);
+XA END 'x12';
+--disable_warnings
+XA PREPARE 'x12';
+--enable_warnings
+--source include/restart_mysqld.inc
+--sorted_result
+XA RECOVER;
+SELECT * FROM t1 WHERE id >= 11 ORDER BY id;
+--echo # the recovered transactions still hold their table's metadata lock
+--connect (c4,localhost,root,,)
+SET SESSION lock_wait_timeout = 1;
+--error ER_LOCK_WAIT_TIMEOUT
 DROP TABLE t1;
+--disconnect c4
+--connection default
+XA COMMIT 'x11';
+XA ROLLBACK 'x12';
+SELECT * FROM t1 WHERE id >= 11 ORDER BY id;
+
+--echo # two tables, one whose name is stored filename-encoded, in two statements each
+CREATE TABLE `t-2` (id INT PRIMARY KEY) ENGINE=TIDESDB;
+XA START 'x13';
+INSERT INTO t1 VALUES (13, 13);
+INSERT INTO `t-2` VALUES (1);
+INSERT INTO t1 VALUES (14, 14);
+INSERT INTO `t-2` VALUES (2);
+XA END 'x13';
+--disable_warnings
+XA PREPARE 'x13';
+--enable_warnings
+--source include/kill_and_restart_mysqld.inc
+--sorted_result
+XA RECOVER;
+--connect (c5,localhost,root,,)
+SET SESSION lock_wait_timeout = 1;
+--error ER_LOCK_WAIT_TIMEOUT
+DROP TABLE `t-2`;
+--error ER_LOCK_WAIT_TIMEOUT
+DROP TABLE t1;
+--disconnect c5
+--connection default
+XA COMMIT 'x13';
+SELECT * FROM t1 WHERE id >= 11 ORDER BY id;
+SELECT * FROM `t-2` ORDER BY id;
+
+--echo # decided transactions are gone after another restart
+--source include/restart_mysqld.inc
+XA RECOVER;
+DROP TABLE t1, `t-2`;

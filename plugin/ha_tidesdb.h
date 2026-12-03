@@ -584,6 +584,11 @@ struct tidesdb_trx_t
        unregistered, which is what MY_ZEROFILL leaves. */
     Ha_trx_info tc_vote;
 
+    /* Tables a user XA transaction write-locked, as "db\0table\0" pairs in
+       filename encoding; recorded with the prepared-in-TC marker so recovery
+       can re-take their metadata locks. NULL outside XA. */
+    std::string *xa_tables;
+
     /* Handlers taking part in the current statement, linked through
        ha_tidesdb::stmt_next_. A bulk mid-statement commit resets txn, which
        ends every iterator open on it; the commit walks this list so each

@@ -1,3 +1,4 @@
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
 CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
 # two-phase commit, then more work on the same session
 XA START 'x1';
@@ -92,4 +93,61 @@ id	v
 10	10
 XA RECOVER;
 formatID	gtrid_length	bqual_length	data
+# prepared transactions survive a restart and a crash, and are decided after
+XA START 'x11';
+INSERT INTO t1 VALUES (11, 11);
+XA END 'x11';
+XA PREPARE 'x11';
+XA START 'x12';
+INSERT INTO t1 VALUES (12, 12);
+XA END 'x12';
+XA PREPARE 'x12';
+# restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	x11
+1	3	0	x12
+SELECT * FROM t1 WHERE id >= 11 ORDER BY id;
+id	v
+# the recovered transactions still hold their table's metadata lock
+SET SESSION lock_wait_timeout = 1;
 DROP TABLE t1;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+XA COMMIT 'x11';
+XA ROLLBACK 'x12';
+SELECT * FROM t1 WHERE id >= 11 ORDER BY id;
+id	v
+11	11
+# two tables, one whose name is stored filename-encoded, in two statements each
+CREATE TABLE `t-2` (id INT PRIMARY KEY) ENGINE=TIDESDB;
+XA START 'x13';
+INSERT INTO t1 VALUES (13, 13);
+INSERT INTO `t-2` VALUES (1);
+INSERT INTO t1 VALUES (14, 14);
+INSERT INTO `t-2` VALUES (2);
+XA END 'x13';
+XA PREPARE 'x13';
+# Kill and restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	x13
+SET SESSION lock_wait_timeout = 1;
+DROP TABLE `t-2`;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+DROP TABLE t1;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+XA COMMIT 'x13';
+SELECT * FROM t1 WHERE id >= 11 ORDER BY id;
+id	v
+11	11
+13	13
+14	14
+SELECT * FROM `t-2` ORDER BY id;
+id
+1
+2
+# decided transactions are gone after another restart
+# restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+DROP TABLE t1, `t-2`;
