@@ -1,3 +1,7 @@
+# Without -DTIDESDB_PERF=1 the capture switch does nothing, so both timed
+# phases run the same code and the comparison measures only host noise; it
+# failed at random on loaded machines. Skip unless the instrumentation exists.
+--source suite/tidesdb/include/have_tidesdb_perf.inc
 --source suite/tidesdb/include/tidesdb_perf_helpers.inc
 
 # Compare INSERT loop wall-clock with capture OFF vs ON. Overhead must
