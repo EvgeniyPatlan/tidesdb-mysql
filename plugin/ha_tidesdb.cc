@@ -41,6 +41,7 @@ extern "C"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
 #include <vector>
 
 #include <climits>     /* PATH_MAX for HF-3 realpath buffer */
@@ -52,6 +53,8 @@ extern "C"
 #include "sql/item.h"  /* Item::val_bool() for ICP evaluation */
 #include "sql/key.h"
 #include "sql/sql_class.h"
+#include "sql/sql_table.h" /* tablename_to_filename */
+#include "sql/xa.h"        /* XID_STATE */
 
 #include "tidesdb_engine_context.h"  /* g_engine_ctx, tdb_get_engine/set_engine */
 #include "tidesdb_atomic_ddl.h"      /* register_tablespace (A-5 atomic-DDL) */
@@ -2206,6 +2209,9 @@ static bool tdb_trx_txn_state(const tidesdb_trx_t *trx, tidesdb_txn_state_t *out
   engine already knows, and a second copy of that fact is a second thing
   that can be wrong.
 */
+static void tdb_xa_tc_forget_thd(THD *thd); /* XA prepared-in-TC marker, defined below */
+static void tdb_trx_clear_xa_tables(tidesdb_trx_t *trx);   /* defined below */
+
 static int tidesdb_prepare(handlerton *, THD *thd, bool all)
 {
     tidesdb_trx_t *trx = (tidesdb_trx_t *)thd_get_ha_data(thd, tidesdb_hton);
@@ -2317,6 +2323,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
        all=true         -> explicit COMMIT or transaction-level end
        all=false        -> statement-level; only a real commit when autocommit */
     bool is_real_commit = all || !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+    if (is_real_commit) tdb_trx_clear_xa_tables(trx);
 
     if (!is_real_commit)
     {
@@ -2379,6 +2386,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
                 prc, (unsigned long)trx->txn_generation);
             return tdb_rc_to_ha(prc, "hton_commit_prepared");
         }
+        tdb_xa_tc_forget_thd(thd);
         trx->txn_generation++;
         trx->needs_reset = true;
         trx->dirty = false;
@@ -2452,6 +2460,7 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
     if (!trx || !trx->txn) return 0;
 
     bool is_real_rollback = all || !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+    if (is_real_rollback) tdb_trx_clear_xa_tables(trx);
 
     if (!is_real_rollback)
     {
@@ -2490,6 +2499,8 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
                 "[TIDESDB] hton_rollback: tidesdb_txn_rollback_prepared returned %d; "
                 "transaction stays prepared and in doubt (gen=%lu)",
                 prc, (unsigned long)trx->txn_generation);
+        else
+            tdb_xa_tc_forget_thd(thd);
     }
     else
     {
@@ -2539,6 +2550,8 @@ static int tidesdb_close_connection(handlerton *, THD *thd)
            table's owner_trx pointers atomically, so no new walker can
            reach `trx` after we get the write-lock; the write-lock
            guarantees no existing walker is still mid-deref. */
+        delete trx->xa_tables;
+        trx->xa_tables = NULL;
         mysql_rwlock_wrlock(&g_trx_lifecycle_lock);
         my_free(trx);
         mysql_rwlock_unlock(&g_trx_lifecycle_lock);
@@ -2614,6 +2627,115 @@ static std::mutex g_indoubt_mutex;
    handed out forever. */
 static size_t g_indoubt_cursor = 0;
 
+/*
+  User XA transactions the transaction coordinator has recorded as prepared.
+
+  After XA PREPARE the server calls set_prepared_in_tc, and at the next start
+  it keeps an engine-prepared external XID (for XA RECOVER / XA COMMIT) only if
+  some engine reports it through recover_prepared_in_tc as PREPARED_IN_TC;
+  everything else is rolled back. TidesDB's prepared record does not say
+  whether the coordinator got that far, so a prepared user XA transaction was
+  rolled back on every restart.
+
+  The marker is the encoded XID, written durably to a hidden column family
+  (names starting "__" are skipped by the orphan reconciler) when
+  set_prepared_in_tc runs, and deleted when the transaction is decided. A
+  prepared transaction without one crashed before the coordinator recorded the
+  prepare, and is rolled back, which is the XA outcome. g_xa_tc_keys mirrors
+  the family in memory (under g_indoubt_mutex) so the commit and rollback paths
+  of ordinary transactions do no I/O for it.
+*/
+static const char *const kXaTcCfName = "__tidesdb_xa_tc";
+static tidesdb_column_family_t *g_xa_tc_cf = NULL;
+static std::map<std::string, std::string> g_xa_tc_keys; /* XID -> xa_tables */
+
+/* One durable put (value = the tables) or delete in a transaction of its own. */
+static int tdb_xa_tc_write(const std::string &key, bool put, const std::string &value = "")
+{
+    if (!g_xa_tc_cf) return TDB_ERR_INVALID_ARGS;
+    tidesdb_txn_t *txn = NULL;
+    int rc = tidesdb_txn_begin(tdb_get_engine(), &txn);
+    if (rc != TDB_SUCCESS) return rc;
+    /* A value of one NUL byte stands for "no tables": an empty value may not
+       be storable. */
+    const std::string v = value.empty() ? std::string(1, '\0') : value;
+    rc = put ? tidesdb_txn_put(txn, g_xa_tc_cf, (const uint8_t *)key.data(), key.size(),
+                               (const uint8_t *)v.data(), v.size(), -1)
+             : tidesdb_txn_delete(txn, g_xa_tc_cf, (const uint8_t *)key.data(), key.size());
+    if (rc == TDB_SUCCESS) rc = tidesdb_txn_commit(txn);
+    if (rc != TDB_SUCCESS) tidesdb_txn_rollback(txn);
+    tidesdb_txn_free(txn);
+    return rc;
+}
+
+/* Open or create the family and load its keys. Called once at startup, after
+   tidesdb_collect_prepared and before the server's XA recovery. */
+static void tdb_xa_tc_open(tidesdb_t *db)
+{
+    g_xa_tc_cf = tidesdb_get_column_family(db, kXaTcCfName);
+    if (!g_xa_tc_cf)
+    {
+        tidesdb_column_family_config_t cfg = tidesdb_default_column_family_config();
+        strncpy(cfg.name, kXaTcCfName, sizeof(cfg.name) - 1);
+        cfg.name[sizeof(cfg.name) - 1] = '\0';
+        int rc = tidesdb_create_column_family(db, cfg.name, &cfg);
+        if (rc != TDB_SUCCESS && rc != TDB_ERR_EXISTS)
+            sql_print_error("[TIDESDB] XA: cannot create %s (rc=%d); prepared user XA transactions "
+                            "will not survive a restart",
+                            kXaTcCfName, rc);
+        g_xa_tc_cf = tidesdb_get_column_family(db, kXaTcCfName);
+        return; /* new and empty */
+    }
+    tidesdb_txn_t *txn = NULL;
+    tidesdb_iter_t *it = NULL;
+    if (tidesdb_txn_begin(db, &txn) != TDB_SUCCESS) return;
+    if (tidesdb_iter_new(txn, g_xa_tc_cf, &it) == TDB_SUCCESS)
+    {
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        for (tidesdb_iter_seek_to_first(it); tidesdb_iter_valid(it); tidesdb_iter_next(it))
+        {
+            uint8_t *k = NULL, *v = NULL;
+            size_t ks = 0, vs = 0;
+            if (tidesdb_iter_key_value(it, &k, &ks, &v, &vs) != TDB_SUCCESS) break;
+            g_xa_tc_keys[std::string((const char *)k, ks)] = std::string((const char *)v, vs);
+            tidesdb_free(k);
+            tidesdb_free(v);
+        }
+        tidesdb_iter_free(it);
+    }
+    tidesdb_txn_rollback(txn);
+    tidesdb_txn_free(txn);
+}
+
+/* Drop the marker for a decided transaction, if it has one. */
+static void tdb_xa_tc_forget(const std::string &key)
+{
+    {
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        if (!g_xa_tc_keys.erase(key)) return;
+    }
+    int rc = tdb_xa_tc_write(key, false);
+    if (rc != TDB_SUCCESS)
+        sql_print_warning("[TIDESDB] XA: could not delete a prepared-in-TC marker (rc=%d); it is "
+                          "dropped at the next start",
+                          rc);
+}
+
+static void tdb_xa_tc_forget_thd(THD *thd)
+{
+    {
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        if (g_xa_tc_keys.empty()) return;
+    }
+    MYSQL_XID mxid;
+    memset(&mxid, 0, sizeof(mxid));
+    thd_get_xid(thd, &mxid);
+    unsigned char buf[TDB_XID_MAX_SERIALIZED];
+    const size_t n = tdb_xid_serialize(mxid.formatID, mxid.gtrid_length, mxid.bqual_length,
+                                       mxid.data, buf, sizeof(buf));
+    if (n) tdb_xa_tc_forget(std::string((const char *)buf, n));
+}
+
 /* Collect what the engine recovered, once, at startup. Called after the
    database is open and before anything can begin a transaction of its own. */
 static void tidesdb_collect_prepared(tidesdb_t *db)
@@ -2664,11 +2786,13 @@ static void tidesdb_release_indoubt()
         if (e.txn) tidesdb_txn_free(e.txn);
     g_indoubt.clear();
     g_indoubt_cursor = 0;
+    g_xa_tc_keys.clear();
+    g_xa_tc_cf = NULL;
 }
 
 /* Hand the server the XIDs it has to decide. Returns how many were written,
    and a short count ends the server's loop. */
-static int tidesdb_xa_recover(handlerton *, XA_recover_txn *xid_list, uint len, MEM_ROOT *)
+static int tidesdb_xa_recover(handlerton *, XA_recover_txn *xid_list, uint len, MEM_ROOT *mem_root)
 {
     if (!xid_list || len == 0) return 0;
 
@@ -2697,7 +2821,51 @@ static int tidesdb_xa_recover(handlerton *, XA_recover_txn *xid_list, uint len, 
         xid_list[written].id.set_gtrid_length(gtrid_len);
         xid_list[written].id.set_bqual_length(bqual_len);
         xid_list[written].id.set_data(data, gtrid_len + bqual_len);
-        xid_list[written].mod_tables = nullptr;
+        /* The server re-takes metadata locks on these tables for each XA
+           transaction it keeps prepared, and does not accept NULL. Internal
+           2PC transactions and XA ones without a marker get an empty list. */
+        auto *tables = new (mem_root) List<st_handler_tablename>();
+        bool oom = !tables;
+        auto m = g_xa_tc_keys.find(e.xid);
+        if (!oom && m != g_xa_tc_keys.end())
+        {
+            /* "db\0table\0" pairs; one NUL byte alone means no tables. */
+            const std::string &blob = m->second;
+            size_t pos = 0;
+            while (pos < blob.size() && !(pos == 0 && blob.size() == 1 && blob[0] == '\0'))
+            {
+                const size_t db_end = blob.find('\0', pos);
+                const size_t tb_end =
+                    db_end == std::string::npos ? std::string::npos : blob.find('\0', db_end + 1);
+                if (db_end == pos || tb_end == std::string::npos)
+                {
+                    sql_print_warning("[TIDESDB] recover: a prepared XA transaction's table list is "
+                                      "damaged; its tables are not locked until it is decided");
+                    break;
+                }
+                auto *t = new (mem_root) st_handler_tablename();
+                char *db_name = strmake_root(mem_root, blob.data() + pos, db_end - pos);
+                char *tb_name =
+                    strmake_root(mem_root, blob.data() + db_end + 1, tb_end - db_end - 1);
+                if (!t || !db_name || !tb_name || tables->push_back(t, mem_root))
+                {
+                    oom = true;
+                    break;
+                }
+                t->db = db_name;
+                t->tablename = tb_name;
+                pos = tb_end + 1;
+            }
+        }
+        if (oom)
+        {
+            /* Hand this entry out again on the next call rather than drop it
+               or report it without its locks. */
+            --g_indoubt_cursor;
+            sql_print_error("[TIDESDB] recover: out of memory listing prepared transactions");
+            break;
+        }
+        xid_list[written].mod_tables = tables;
         written++;
     }
     return (int)written;
@@ -2716,10 +2884,13 @@ static xa_status_code tidesdb_resolve_by_xid(XID *xid, int (*fn)(tidesdb_txn_t *
     if (n == 0) return XAER_NOTA;
     const std::string key((const char *)buf, n);
 
-    std::lock_guard<std::mutex> guard(g_indoubt_mutex);
-    for (size_t i = 0; i < g_indoubt.size(); i++)
+    bool marked = false;
     {
-        if (g_indoubt[i].xid != key) continue;
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        size_t i = 0;
+        while (i < g_indoubt.size() && g_indoubt[i].xid != key) i++;
+        /* Not ours. The server asks every engine about every XID it recovered. */
+        if (i == g_indoubt.size()) return XAER_NOTA;
 
         const int rc = fn(g_indoubt[i].txn);
         if (rc != TDB_SUCCESS)
@@ -2733,10 +2904,15 @@ static xa_status_code tidesdb_resolve_by_xid(XID *xid, int (*fn)(tidesdb_txn_t *
         tidesdb_txn_free(g_indoubt[i].txn);
         g_indoubt.erase(g_indoubt.begin() + (long)i);
         if (g_indoubt_cursor > i) g_indoubt_cursor--;
-        return XA_OK;
+        marked = g_xa_tc_keys.erase(key) > 0;
     }
-    /* Not ours. The server asks every engine about every XID it recovered. */
-    return XAER_NOTA;
+    /* Decided: drop the prepared-in-TC marker, outside the lock since it is a
+       durable write. A failed delete leaves a stale marker, dropped at the
+       next start. */
+    if (marked && tdb_xa_tc_write(key, false) != TDB_SUCCESS)
+        sql_print_warning("[TIDESDB] XA: could not delete a prepared-in-TC marker; it is "
+                          "dropped at the next start");
+    return XA_OK;
 }
 
 /* Move a prepared transaction off its session and onto the in-doubt list,
@@ -2819,6 +2995,111 @@ static void tidesdb_replace_native_trx(THD *thd, void *new_trx_arg, void **ptr_t
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
     row_locks_release_all(trx);
+}
+
+/* XA PREPARE: the coordinator has recorded the prepare; record that it did. */
+static int tidesdb_set_prepared_in_tc(handlerton *, THD *thd)
+{
+    tidesdb_trx_t *trx = (tidesdb_trx_t *)thd_get_ha_data(thd, tidesdb_hton);
+    tidesdb_txn_state_t st = TDB_TXN_STATE_ACTIVE;
+    /* A read-only transaction prepared nothing, so there is nothing to keep. */
+    if (!trx || !trx->txn || !tdb_trx_txn_state(trx, &st) || st != TDB_TXN_STATE_PREPARED)
+        return 0;
+    MYSQL_XID mxid;
+    memset(&mxid, 0, sizeof(mxid));
+    thd_get_xid(thd, &mxid);
+    unsigned char buf[TDB_XID_MAX_SERIALIZED];
+    const size_t n = tdb_xid_serialize(mxid.formatID, mxid.gtrid_length, mxid.bqual_length,
+                                       mxid.data, buf, sizeof(buf));
+    if (n == 0) return HA_ERR_INTERNAL_ERROR;
+    const std::string key((const char *)buf, n);
+    const std::string tables = trx->xa_tables ? *trx->xa_tables : std::string();
+    const int rc = tdb_xa_tc_write(key, true, tables);
+    if (rc != TDB_SUCCESS)
+    {
+        sql_print_error("[TIDESDB] XA PREPARE: could not record the prepare (rc=%d)", rc);
+        return tdb_rc_to_ha(rc, "set_prepared_in_tc");
+    }
+    tdb_trx_clear_xa_tables(trx);
+    std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+    g_xa_tc_keys[key] = tables;
+    return 0;
+}
+
+/* Startup: report every prepared transaction that has a marker as prepared in
+   the TC, so the server keeps it, and drop markers whose transaction is gone
+   (decided before a crash cut the marker's delete short). */
+static int tidesdb_recover_prepared_in_tc(handlerton *, Xa_state_list &xa_list)
+{
+    std::vector<std::string> stale;
+    {
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        for (const auto &kv : g_xa_tc_keys)
+        {
+            const std::string &key = kv.first;
+            bool prepared = false;
+            for (const auto &e : g_indoubt)
+                if (e.xid == key)
+                {
+                    prepared = true;
+                    break;
+                }
+            if (!prepared)
+            {
+                stale.push_back(key);
+                continue;
+            }
+            long format_id = 0, gtrid_len = 0, bqual_len = 0;
+            char data[TDB_XID_DATA_SIZE];
+            if (!tdb_xid_deserialize((const unsigned char *)key.data(), key.size(), &format_id,
+                                     &gtrid_len, &bqual_len, data))
+                continue;
+            XID xid;
+            xid.set_format_id(format_id);
+            xid.set_gtrid_length(gtrid_len);
+            xid.set_bqual_length(bqual_len);
+            xid.set_data(data, gtrid_len + bqual_len);
+            xa_list.add(xid, enum_ha_recover_xa_state::PREPARED_IN_TC);
+        }
+    }
+    for (const std::string &key : stale) tdb_xa_tc_forget(key);
+    return 0;
+}
+
+/* Recovery keeps an XA transaction prepared because the coordinator (the
+   binlog) says so, or because our marker did. If the server stopped between
+   the binlog's XA PREPARE and our set_prepared_in_tc, there is no marker yet:
+   write one (without tables, which we no longer know) so the transaction also
+   survives the next restart. */
+static xa_status_code tidesdb_set_prepared_in_tc_by_xid(handlerton *, XID *xid)
+{
+    if (!xid) return XAER_NOTA;
+    unsigned char buf[TDB_XID_MAX_SERIALIZED];
+    const size_t n = tdb_xid_serialize(xid->get_format_id(), xid->get_gtrid_length(),
+                                       xid->get_bqual_length(), xid->get_data(), buf, sizeof(buf));
+    if (n == 0) return XAER_NOTA;
+    const std::string key((const char *)buf, n);
+    {
+        std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+        if (g_xa_tc_keys.count(key)) return XA_OK;
+        bool prepared_here = false;
+        for (const TdbInDoubtTxn &e : g_indoubt)
+            if (e.xid == key)
+            {
+                prepared_here = true;
+                break;
+            }
+        if (!prepared_here) return XA_OK; /* not ours to record */
+    }
+    const int rc = tdb_xa_tc_write(key, true);
+    if (rc != TDB_SUCCESS)
+    {
+        sql_print_error("[TIDESDB] XA: cannot record a recovered prepared transaction (rc=%d)", rc);
+        return XAER_RMERR;
+    }
+    std::lock_guard<std::mutex> guard(g_indoubt_mutex);
+    g_xa_tc_keys.emplace(key, std::string(1, '\0'));
+    return XA_OK;
 }
 
 static xa_status_code tidesdb_commit_by_xid(handlerton *, XID *xid)
@@ -3491,13 +3772,14 @@ static int tidesdb_init_func(void *p)
        server decided, which is worse than not preparing at all: the batch
        would sit in doubt forever instead of being resolved from the binlog.
 
-       recover_prepared_in_tc / set_prepared_in_tc are deliberately not
-       registered. They serve externally coordinated (user XA) transactions
-       prepared in the server's transaction coordinator, which is a larger
-       contract than internal 2PC recovery and is not what this covers. */
+       recover_prepared_in_tc / set_prepared_in_tc / set_prepared_in_tc_by_xid
+       keep user XA transactions prepared across a restart; see g_xa_tc_keys. */
     tidesdb_hton->recover = tidesdb_xa_recover;
     tidesdb_hton->commit_by_xid = tidesdb_commit_by_xid;
     tidesdb_hton->rollback_by_xid = tidesdb_rollback_by_xid;
+    tidesdb_hton->recover_prepared_in_tc = tidesdb_recover_prepared_in_tc;
+    tidesdb_hton->set_prepared_in_tc = tidesdb_set_prepared_in_tc;
+    tidesdb_hton->set_prepared_in_tc_by_xid = tidesdb_set_prepared_in_tc_by_xid;
     tidesdb_hton->replace_native_transaction_in_thd = tidesdb_replace_native_trx;
     tidesdb_hton->close_connection = tidesdb_close_connection;
 
@@ -3749,6 +4031,7 @@ static int tidesdb_init_func(void *p)
        database opens, and the server resolves it against the binlog through
        the recover / commit_by_xid / rollback_by_xid hooks. */
     tidesdb_collect_prepared(opened);
+    tdb_xa_tc_open(opened);
 
     /* The __tidesql_schema discovery CF was created only in object-store mode,
        so replicas could read table definitions out of shared storage. With
@@ -3835,6 +4118,12 @@ static int tidesdb_hton_panic(handlerton *, enum ha_panic_function flag)
        tablespace ptr) BEFORE tidesdb_close. Idempotent vs the deinit path
        -- whichever fires first wins. */
     g_engine_ctx.reset();
+    /* The server calls panic before deinit, so free the parked prepared
+       transactions here, while the database is still open: in v10.1+ a txn
+       free leaves the engine's transaction registry, which tidesdb_close
+       destroys (ASAN: heap-use-after-free in tidesdb_txn_registry_remove).
+       Idempotent with the same call in deinit. */
+    tidesdb_release_indoubt();
     /* Take ownership atomically: any handler thread that loads after this
        point sees nullptr and short-circuits cleanly. We swap rather than
        load+store so no second caller can race us into a double-close. */
@@ -9593,6 +9882,35 @@ int ha_tidesdb::start_stmt(THD *thd, thr_lock_type lock_type)
         thd, lock_type == TL_READ_WITH_SHARED_LOCKS || lock_type >= TL_FIRST_WRITE));
 }
 
+/* Remember a table a user XA transaction writes, for the prepared-in-TC
+   marker (see g_xa_tc_keys). Once per table per statement, XA only. */
+static void tdb_trx_note_xa_table(THD *thd, tidesdb_trx_t *trx, TABLE *tbl)
+{
+    if (!tbl || !thd->get_transaction()->xid_state()->has_state(XID_STATE::XA_ACTIVE)) return;
+    char db[FN_REFLEN], name[FN_REFLEN];
+    const size_t dl = tablename_to_filename(tbl->s->db.str, db, sizeof(db));
+    const size_t nl = tablename_to_filename(tbl->s->table_name.str, name, sizeof(name));
+    std::string entry(db, dl);
+    entry.push_back('\0');
+    entry.append(name, nl);
+    entry.push_back('\0');
+    if (!trx->xa_tables) trx->xa_tables = new (std::nothrow) std::string();
+    if (!trx->xa_tables) return;
+    /* entries are whole "db\0name\0" pairs, so a match at a pair boundary */
+    const std::string &all = *trx->xa_tables;
+    for (size_t pos = 0; pos < all.size();)
+    {
+        if (all.compare(pos, entry.size(), entry) == 0) return;
+        pos = all.find('\0', all.find('\0', pos) + 1) + 1;
+    }
+    trx->xa_tables->append(entry);
+}
+
+static void tdb_trx_clear_xa_tables(tidesdb_trx_t *trx)
+{
+    if (trx && trx->xa_tables) trx->xa_tables->clear();
+}
+
 int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
 {
     /* We resolve per-statement THD shape once and cache to ensure_stmt_txn
@@ -9629,6 +9947,7 @@ int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
     cached_thd_ = thd;
     cached_trx_ = trx;
     stmt_link(trx);
+    if (write_lock) tdb_trx_note_xa_table(thd, trx, table);
 
     /* We register at statement level (its always needed per statement) */
     trans_register_ha(thd, false, ht, 0);
