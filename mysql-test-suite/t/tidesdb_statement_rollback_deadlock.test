@@ -1,0 +1,50 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# A deadlock victim must lose its whole transaction, row locks included, as in
+# InnoDB. Undoing only the failed statement would leave the victim holding the
+# lock its peer waits for.
+#
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1,1),(2,2);
+
+connect (conA, localhost, root,,);
+connect (conB, localhost, root,,);
+
+connection conA;
+BEGIN;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+
+connection conB;
+BEGIN;
+INSERT INTO u VALUES (7);
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+
+connection conA;
+send SELECT * FROM t WHERE id = 2 FOR UPDATE;
+
+connection conB;
+--sleep 1
+--error ER_LOCK_DEADLOCK
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+--echo # the victim's transaction is gone, its earlier INSERT with it
+SELECT COUNT(*) FROM u;
+COMMIT;
+
+connection conA;
+--echo # conA gets the lock the victim held
+reap;
+UPDATE t SET v = 20 WHERE id = 2;
+COMMIT;
+
+connection default;
+SELECT * FROM t ORDER BY id;
+SELECT COUNT(*) FROM u;
+
+disconnect conA;
+disconnect conB;
+DROP TABLE t, u;
+
+--source suite/tidesdb/include/cleanup_tidesdb.inc
+--echo # Done.

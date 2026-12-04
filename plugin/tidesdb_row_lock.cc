@@ -186,6 +186,7 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, b
     {
         trx->waiting_on.store(nullptr, std::memory_order_relaxed);
         mysql_mutex_unlock(&part->mutex);
+        if (thd) thd_mark_transaction_to_rollback(thd, 1); /* see tdb_rc_to_ha */
         return HA_ERR_LOCK_DEADLOCK;
     }
 
@@ -246,6 +247,7 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, b
     if (deadlock_in_wait)
     {
         mysql_mutex_unlock(&part->mutex);
+        if (thd) thd_mark_transaction_to_rollback(thd, 1); /* see tdb_rc_to_ha */
         return HA_ERR_LOCK_DEADLOCK;
     }
 
