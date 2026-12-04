@@ -21,7 +21,7 @@ FROM oraclelinux:9 AS builder
 
 ARG MYSQL_VERSION=9.7.2
 ARG MYSQL_TAG=mysql-${MYSQL_VERSION}
-ARG TIDESDB_TAG=v10.2.1
+ARG TIDESDB_TAG=v10.2.2
 
 RUN dnf -y install --setopt=install_weak_deps=False \
         oracle-epel-release-el9 oraclelinux-developer-release-el9 && \
@@ -124,5 +124,17 @@ RUN ls -la /build/mysql-server/build/plugin_output_directory/ha_tidesdb.so
 
 # Bake the project's MTR suite into the server test tree.
 COPY mysql-test-suite/ /build/mysql-server/mysql-test/suite/tidesdb/
+
+# TidesDB 10.2.2 and later refuse to open as root (TDB_ERR_ROOT_EXECUTION),
+# and mtr starts mysqld as the user that runs it, so the suite runs as an
+# unprivileged user. mtr writes var/ under build/mysql-test, .reject files in
+# the suite, and a few config files into the two output directories. Those
+# two only need to be writable themselves: a recursive chown would copy the
+# whole build into a new layer.
+RUN useradd --create-home mtr && \
+    chown -R mtr /build/mysql-server/build/mysql-test /build/mysql-server/mysql-test && \
+    chown mtr /build/mysql-server/build/plugin_output_directory \
+              /build/mysql-server/build/runtime_output_directory
+USER mtr
 
 WORKDIR /build/mysql-server/build/mysql-test
