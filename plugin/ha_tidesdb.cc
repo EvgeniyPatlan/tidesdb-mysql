@@ -2420,7 +2420,10 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
        conflict, which is what keeps the binlog-ordering assertion clear. */
     if (cst_known && cst == TDB_TXN_STATE_PREPARED)
     {
-        int prc = tidesdb_txn_commit_prepared(trx->txn);
+        /* From TidesDB 10.2.2 a running backup can hold the commit back past
+           the engine's own wait and report TDB_ERR_LOCKED; the transaction
+           stays prepared, so asking again is safe and usually succeeds. */
+        int prc = tdb_retry_transient([&] { return tidesdb_txn_commit_prepared(trx->txn); });
         if (prc != TDB_SUCCESS)
         {
             /* The transaction stays prepared so the decision can be retried,
@@ -4021,6 +4024,19 @@ static int tidesdb_init_func(void *p)
     int rc = tidesdb_open(&cfg, &opened);
     if (rc != TDB_SUCCESS)
     {
+#ifdef TDB_ERR_ROOT_EXECUTION
+        /* TidesDB 10.2.2 and later refuse to open as root: files created as
+           root could not be opened again by the mysql user. Say so plainly
+           instead of leaving a bare error number. */
+        if (rc == TDB_ERR_ROOT_EXECUTION)
+        {
+            sql_print_error(
+                "[TIDESDB] TidesDB refuses to run as root (err=%d). Start mysqld as an "
+                "unprivileged user, e.g. --user=mysql.",
+                rc);
+            DBUG_RETURN(1);
+        }
+#endif
         sql_print_error("[TIDESDB] Failed to open TidesDB at %s (err=%d)", g_engine_ctx.path.c_str(), rc);
         DBUG_RETURN(1);
     }
