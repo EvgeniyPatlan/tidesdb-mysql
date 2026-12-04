@@ -168,7 +168,21 @@ PSI_rwlock_key g_trx_lifecycle_lock_key;
   (1213) and can retry in its own retry loop, instead of seeing the opaque
   HA_ERR_GENERIC / ER_GET_ERRNO 1030.
 */
+static int tdb_rc_to_ha_code(int rc, const char *ctx);
+
+/* As InnoDB does for its deadlocks: an error that tells the client to retry
+   the whole transaction must also end it. The server does not roll a
+   transaction back for HA_ERR_LOCK_DEADLOCK by itself; it only rolls back the
+   statement, which keeps the earlier statements' writes and row locks -- a
+   deadlock victim would go on holding the locks its peer waits for. */
 static int tdb_rc_to_ha(int rc, const char *ctx)
+{
+    const int ha = tdb_rc_to_ha_code(rc, ctx);
+    if (ha == HA_ERR_LOCK_DEADLOCK && current_thd) thd_mark_transaction_to_rollback(current_thd, 1);
+    return ha;
+}
+
+static int tdb_rc_to_ha_code(int rc, const char *ctx)
 {
     switch (rc)
     {
@@ -2274,7 +2288,7 @@ static int tidesdb_prepare(handlerton *, THD *thd, bool all)
     /* Release any active stmt savepoint before commit (TidesDB requires this). */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 
@@ -2301,6 +2315,7 @@ static int tidesdb_prepare(handlerton *, THD *thd, bool all)
         tidesdb_txn_rollback(trx->txn);
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
         trx->dirty = false;
         trx->stmt_savepoint_active = false;
         row_locks_release_all(trx);
@@ -2390,7 +2405,17 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
            The trade-off is a statement failure aborts the entire txn
            instead of undoing just that statement.  For OLTP this is
            acceptable since the client will retry the whole transaction
-           anyway after a conflict/error. */
+           anyway after a conflict/error.
+
+           That note predates TidesDB 10, where a savepoint only records the
+           write-set count. Writing statements now take one ("stmt", see
+           ha_tidesdb::mark_stmt_dirty), so a failed statement is undone on
+           its own; the statement succeeded, so let it go. */
+        if (trx->stmt_savepoint_active)
+        {
+            tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+            trx->stmt_savepoint_active = false;
+        }
         trx->stmt_was_dirty = false;
 
         /* Rows were written, so conflicts must be found in prepare. */
@@ -2408,6 +2433,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
     {
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
         trx->dirty = false;
         trx->stmt_savepoint_active = false;
         row_locks_release_all(trx);
@@ -2436,6 +2462,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
         tdb_xa_tc_forget_thd(thd);
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
         trx->dirty = false;
         trx->stmt_savepoint_active = false;
         row_locks_release_all(trx);
@@ -2446,7 +2473,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
        Savepoints must be explicitly released before txn_commit. */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 
@@ -2482,6 +2509,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
         }
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
     }
     else
     {
@@ -2489,6 +2517,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
         tidesdb_txn_rollback(trx->txn);
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
     }
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
@@ -2511,17 +2540,55 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
 
     if (!is_real_rollback)
     {
-        /* Statement-level rollback inside a multi-statement transaction.
-           Without per-statement savepoints (see tidesdb_commit note),
-           we fall through to full transaction rollback.  This is the
-           same behavior as many simple storage engines and is correct --
-           OLTP clients retry the entire transaction after any error. */
+        /* Statement-level rollback inside a multi-statement transaction: undo
+           this statement only. Rolling back the whole transaction here, as
+           this engine once did, lost the earlier statements' writes while the
+           session carried on in a fresh transaction, so a later COMMIT
+           reported success for a transaction that was half gone. Errors that
+           must end the transaction (deadlock, conflict) mark it for rollback
+           where they arise (tdb_rc_to_ha, row_lock_acquire), and the server
+           then calls this hook again with all=true. */
+        /* An engine transaction that is no longer active (aborted on a
+           conflict, expired) cannot go on: end it and tell the server. */
+        tidesdb_txn_state_t sst = TDB_TXN_STATE_ACTIVE;
+        const bool txn_gone = tdb_trx_txn_state(trx, &sst) && sst != TDB_TXN_STATE_ACTIVE;
+        if (!txn_gone && !trx->stmt_was_dirty)
+        {
+            /* The statement wrote nothing; there is nothing to undo. */
+            return 0;
+        }
+        if (!txn_gone && trx->stmt_savepoint_active)
+        {
+            /* The truncation frees write-set entries the statement's open
+               iterators may point into. */
+            ha_tidesdb::stmt_drop_iterators(trx);
+            int src = tidesdb_txn_rollback_to_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+            (void)tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+            trx->stmt_savepoint_active = false;
+            if (src == TDB_SUCCESS)
+            {
+                trx->dirty = trx->stmt_dirty_before;
+                trx->stmt_was_dirty = false;
+                return 0;
+            }
+            if (src != TDB_ERR_NOT_FOUND)
+                sql_print_warning(
+                    "[TIDESDB] statement rollback to savepoint failed (rc=%d); "
+                    "rolling back the whole transaction",
+                    src);
+        }
+        /* The engine transaction is gone, the savepoint is missing or it
+           could not be applied: the whole transaction goes, and the server is
+           told so. A bulk mid-statement commit (maybe_bulk_commit) inside
+           BEGIN has already made earlier writes durable; this cannot undo
+           those. */
+        thd_mark_transaction_to_rollback(thd, true);
     }
 
     /* We release any user-created savepoints before full rollback. */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 
@@ -2556,6 +2623,7 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
     }
     trx->txn_generation++;
     trx->needs_reset = true;
+    trx->stmt_was_dirty = false;
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
     row_locks_release_all(trx);
@@ -3038,6 +3106,7 @@ static void tidesdb_replace_native_trx(THD *thd, void *new_trx_arg, void **ptr_t
        start a fresh snapshot. */
     tidesdb_txn_rollback(trx->txn);
     trx->needs_reset = true;
+    trx->stmt_was_dirty = false;
     trx->txn_generation++;
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
@@ -6118,11 +6187,13 @@ int ha_tidesdb::write_row(uchar *buf)
        is allowed only while the transaction holds no writes. The refresh may
        also restart the transaction, so read the handle afterwards. */
     tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-    if (trx)
     {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
+        int mrc = mark_stmt_dirty(trx);
+        if (mrc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(mrc);
+        }
     }
 
     /* We cache THDVAR lookups once per statement. */
@@ -7418,11 +7489,13 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
         }
     }
     tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-    if (trx)
     {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
+        int mrc = mark_stmt_dirty(trx);
+        if (mrc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(mrc);
+        }
     }
 
     /* We populate THDVAR cache if not yet done this statement */
@@ -7769,11 +7842,13 @@ int ha_tidesdb::delete_row(const uchar *buf)
         }
     }
     tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-    if (trx)
     {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
+        int mrc = mark_stmt_dirty(trx);
+        if (mrc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(mrc);
+        }
     }
 
     /* We delete data row */
@@ -8141,6 +8216,9 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
 
     stmt_txn = trx->txn;
     trx->txn_generation++;
+    /* The commit ended the transaction the statement savepoint (and any user
+       savepoint) belonged to. */
+    trx->stmt_savepoint_active = false;
 
     for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_) h->scan_restore_position(trx);
     return 0;
@@ -8170,6 +8248,43 @@ void ha_tidesdb::stmt_unlink()
     }
     stmt_trx_ = NULL;
     stmt_next_ = NULL;
+}
+
+void ha_tidesdb::stmt_drop_iterators(tidesdb_trx_t *trx)
+{
+    for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)
+    {
+        if (h->scan_iter)
+        {
+            tidesdb_iter_free(h->scan_iter);
+            h->scan_iter = NULL;
+            h->scan_iter_cf_ = NULL;
+            h->scan_iter_txn_ = NULL;
+        }
+        h->free_dup_iter_cache();
+    }
+}
+
+/* The statement is about to write for the first time. Inside a
+   multi-statement transaction, mark the write set's position first, so that
+   if the statement fails, tidesdb_rollback undoes just this statement and the
+   transaction's earlier statements survive, as in InnoDB. A TidesDB 10
+   savepoint only records the write-set count, so this is cheap. */
+int ha_tidesdb::mark_stmt_dirty(tidesdb_trx_t *trx)
+{
+    stmt_txn_dirty = true;
+    if (!trx) return 0;
+    if (!trx->stmt_was_dirty && trx->txn &&
+        thd_test_options(cached_thd_ ? cached_thd_ : ha_thd(), OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
+    {
+        int rc = tidesdb_txn_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+        if (rc != TDB_SUCCESS) return tdb_rc_to_ha(rc, "statement savepoint");
+        trx->stmt_dirty_before = trx->dirty;
+        trx->stmt_savepoint_active = true;
+    }
+    trx->dirty = true;
+    trx->stmt_was_dirty = true;
+    return 0;
 }
 
 void ha_tidesdb::stmt_forget_all(tidesdb_trx_t *trx)
@@ -10050,6 +10165,10 @@ int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
        hash lookup on every row operation. */
     cached_thd_ = thd;
     cached_trx_ = trx;
+    /* The first table of a statement: nothing written by it yet. A savepoint
+       still marked (a statement whose end the engine never heard of) would
+       roll back too far; mark_stmt_dirty re-marks it at the first write. */
+    if (!trx->stmt_handlers) trx->stmt_was_dirty = false;
     stmt_link(trx);
     if (write_lock) tdb_trx_note_xa_table(thd, trx, table);
 
@@ -10207,7 +10326,7 @@ static void tidesdb_flush_engine_txn_before_cf_mutation(THD *thd)
     /* Release any active stmt savepoint before commit (TidesDB requires this). */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 

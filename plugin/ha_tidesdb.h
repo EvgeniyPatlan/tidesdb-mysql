@@ -124,6 +124,11 @@ static constexpr uint SEC_IDX_KEY_BUF_LEN = (MAX_KEY_LENGTH * 2) + 2;
    and the in-memory query-MBR cache on the handler. */
 static constexpr uint SPATIAL_MBR_DIMS = 4;
 
+/* Engine savepoint marking the start of the current statement's writes in a
+   multi-statement transaction (see ha_tidesdb::mark_stmt_dirty). User
+   savepoint names are synthesized from pointers and never collide with it. */
+static constexpr const char TDB_STMT_SAVEPOINT[] = "stmt";
+
 /* CF naming */
 static constexpr const char CF_INDEX_INFIX[] = "__idx_";
 
@@ -560,6 +565,7 @@ struct tidesdb_trx_t
     bool dirty;                 /* true once any DML uses txn */
     bool stmt_savepoint_active; /* true while a "stmt" savepoint exists */
     bool stmt_was_dirty;        /* true if current stmt had writes */
+    bool stmt_dirty_before;     /* trx->dirty when the "stmt" savepoint was taken */
     bool needs_reset;           /* true after commit/rollback; cleared after txn_reset */
     bool has_savepoint;         /* a user SAVEPOINT exists; the txn must not be reset */
     tidesdb_isolation_level_t isolation_level; /* from first table opened */
@@ -642,6 +648,9 @@ class ha_tidesdb : public handler
   public:
     /* Detach every handler from trx->stmt_handlers, before trx is freed. */
     static void stmt_forget_all(tidesdb_trx_t *trx);
+    /* Free every iterator of the statement's handlers, before a rollback to
+       the statement savepoint truncates the write set they read. */
+    static void stmt_drop_iterators(tidesdb_trx_t *trx);
     /* True if any handler in trx's current statement holds an iterator. */
     static bool stmt_iterators_open(tidesdb_trx_t *trx);
     /* Point every handler in trx's statement from txn `from` to `to`. */
@@ -853,6 +862,7 @@ class ha_tidesdb : public handler
     int ensure_stmt_txn(); /* lazy txn creation on first data access */
     int begin_statement(THD *thd, bool write_lock); /* per-statement setup */
     void end_statement(THD *thd);                    /* per-statement teardown */
+    int mark_stmt_dirty(tidesdb_trx_t *trx);        /* first write: stmt savepoint */
     TidesDB_share *get_share();
     const std::string &serialize_row(const uchar *buf);
     void deserialize_row(uchar *buf, const uchar *data, size_t len);
