@@ -704,6 +704,16 @@ class ha_tidesdb : public handler
     tidesdb_txn_t *dup_iter_txn_[MAX_KEY]; /* txn each was created on */
     uint64_t dup_iter_txn_gen_[MAX_KEY];   /* txn_generation when created */
     uint dup_iter_count_;                  /* number of slots populated */
+    /* True when the cached iterator may not see this transaction's own
+       writes to the index. The engine overlays a transaction's buffered
+       writes on an iterator only if the transaction had already written to
+       that column family when the iterator was built; an iterator built
+       before the first write never sees rows written after it. */
+    bool dup_iter_blind_[MAX_KEY];
+    /* Transaction (handle + generation) this handler last wrote each index
+       in. Once it has, a new iterator on that index carries the overlay. */
+    tidesdb_txn_t *idx_written_txn_[MAX_KEY];
+    uint64_t idx_written_gen_[MAX_KEY];
 
     /* Reusable buffer for tidesdb_txn_get values -- avoids malloc/free per
        point-lookup.  Retains heap capacity across calls. */
@@ -860,6 +870,17 @@ class ha_tidesdb : public handler
 
     /* Build memcmp-comparable key bytes into out[]; returns byte count */
     uint make_comparable_key(KEY *key_info, const uchar *record, uint num_parts, uchar *out);
+
+    /* UNIQUE secondary index enforcement (see the .cc for the protocol) */
+    bool is_unique_secondary(uint i) const;
+    bool key_has_null(const KEY *ki, const uchar *record) const;
+    int check_unique_secondary(uint i, const uchar *record, const uchar *self_pk,
+                               uint self_pk_len);
+    int claim_unique_value(uint i, const uchar *record);
+    void note_index_write(uint i);
+    int update_check_unique(const uchar *old_data, const uchar *new_data, const uchar *old_pk,
+                            uint old_pk_len, const uchar *new_pk, uint new_pk_len,
+                            bool pk_changed);
 
     /* Convert key_copy-format search key directly to comparable bytes */
     uint key_copy_to_comparable(KEY *key_info, const uchar *key_buf, uint key_len, uchar *out);
