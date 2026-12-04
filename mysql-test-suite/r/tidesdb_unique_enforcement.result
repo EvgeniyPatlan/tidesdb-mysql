@@ -1,0 +1,193 @@
+call mtr.add_suppression("\\[TIDESDB\\].*TDB_ERR_CONFLICT");
+CREATE TABLE t (id INT PRIMARY KEY, e INT, UNIQUE KEY (e)) ENGINE=TIDESDB;
+# ---- multi-row INSERT with a duplicate inside the statement ----
+INSERT INTO t VALUES (3,5),(4,5);
+ERROR 23000: Duplicate entry '5' for key 't.e'
+SELECT * FROM t ORDER BY id;
+id	e
+INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,2);
+ERROR 23000: Duplicate entry '2' for key 't.e'
+SELECT * FROM t ORDER BY id;
+id	e
+INSERT INTO t VALUES (1,1),(2,2);
+# ---- INSERT IGNORE keeps the first of the duplicates ----
+INSERT IGNORE INTO t VALUES (5,7),(6,7),(7,8);
+Warnings:
+Warning	1062	Duplicate entry '7' for key 't.e'
+SELECT * FROM t ORDER BY id;
+id	e
+1	1
+2	2
+5	7
+7	8
+# ---- UPDATE onto another row's UNIQUE value ----
+UPDATE t SET e=1 WHERE id=2;
+ERROR 23000: Duplicate entry '1' for key 't.e'
+# ---- UPDATE onto another row's PK ----
+UPDATE t SET id=1 WHERE id=2;
+ERROR 23000: Duplicate entry '1' for key 't.PRIMARY'
+SELECT * FROM t ORDER BY id;
+id	e
+1	1
+2	2
+5	7
+7	8
+SELECT id FROM t WHERE e=1;
+id
+1
+SELECT id FROM t WHERE e=2;
+id
+2
+# ---- UPDATEs that keep the constraint still work ----
+UPDATE t SET e=e WHERE id=1;
+UPDATE t SET id=10 WHERE id=1;
+UPDATE t SET e=100 WHERE id=10;
+UPDATE t SET e=1 WHERE id=2;
+UPDATE t SET e=e+1000;
+SELECT * FROM t ORDER BY id;
+id	e
+2	1001
+5	1007
+7	1008
+10	1100
+SELECT id FROM t WHERE e=1001;
+id
+2
+# a value freed earlier in the same statement can be taken later in it
+UPDATE t SET e = CASE id WHEN 2 THEN 9 WHEN 10 THEN 1001 ELSE e END ORDER BY id;
+SELECT * FROM t ORDER BY id;
+id	e
+2	9
+5	1007
+7	1008
+10	1001
+CHECK TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+# ---- NULL never collides ----
+INSERT INTO t VALUES (20,NULL),(21,NULL);
+UPDATE t SET e=NULL WHERE id=5;
+SELECT COUNT(*) FROM t WHERE e IS NULL;
+COUNT(*)
+3
+# ---- REPLACE and ON DUPLICATE KEY UPDATE through a UNIQUE key ----
+CREATE TABLE r (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (a), UNIQUE KEY (b)) ENGINE=TIDESDB;
+INSERT INTO r VALUES (1,1,1),(2,2,2);
+REPLACE INTO r VALUES (3,1,2);
+SELECT * FROM r ORDER BY id;
+id	a	b
+3	1	2
+INSERT INTO r VALUES (4,1,4) ON DUPLICATE KEY UPDATE b=b+10;
+SELECT * FROM r ORDER BY id;
+id	a	b
+3	1	12
+REPLACE INTO r VALUES (5,6,7),(6,6,8);
+SELECT * FROM r ORDER BY id;
+id	a	b
+3	1	12
+6	6	8
+CHECK TABLE r;
+Table	Op	Msg_type	Msg_text
+test.r	check	status	OK
+DROP TABLE r;
+# ---- composite UNIQUE ----
+CREATE TABLE c (id INT PRIMARY KEY, x INT, y VARCHAR(10), UNIQUE KEY (x,y)) ENGINE=TIDESDB;
+INSERT INTO c VALUES (1,1,'a'),(2,1,'b'),(3,2,'a');
+INSERT INTO c VALUES (4,1,'c'),(5,1,'c');
+ERROR 23000: Duplicate entry '1-c' for key 'c.x'
+UPDATE c SET y='a' WHERE id=2;
+ERROR 23000: Duplicate entry '1-a' for key 'c.x'
+SELECT * FROM c ORDER BY id;
+id	x	y
+1	1	a
+2	1	b
+3	2	a
+DROP TABLE c;
+# ---- hidden PK ----
+CREATE TABLE h (e INT, UNIQUE KEY (e)) ENGINE=TIDESDB;
+INSERT INTO h VALUES (1),(1);
+ERROR 23000: Duplicate entry '1' for key 'h.e'
+INSERT INTO h VALUES (1),(2);
+UPDATE h SET e=1 WHERE e=2;
+ERROR 23000: Duplicate entry '1' for key 'h.e'
+SELECT * FROM h ORDER BY e;
+e
+1
+2
+DROP TABLE h;
+# ---- multi-row duplicate after ROLLBACK TO SAVEPOINT ----
+TRUNCATE TABLE t;
+BEGIN;
+SAVEPOINT s;
+INSERT INTO t VALUES (1,5);
+ROLLBACK TO SAVEPOINT s;
+INSERT INTO t VALUES (3,6),(4,6);
+ERROR 23000: Duplicate entry '6' for key 't.e'
+ROLLBACK;
+BEGIN;
+SAVEPOINT s;
+INSERT INTO t VALUES (1,5),(2,7);
+ROLLBACK TO SAVEPOINT s;
+INSERT INTO t VALUES (3,6),(4,6);
+ERROR 23000: Duplicate entry '6' for key 't.e'
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+# ---- two transactions insert the same UNIQUE value (#25) ----
+TRUNCATE TABLE t;
+BEGIN;
+INSERT INTO t VALUES (1,7);
+BEGIN;
+INSERT INTO t VALUES (2,7);
+COMMIT;
+COMMIT;
+Got one of the listed errors
+SELECT * FROM t ORDER BY id;
+id	e
+1	7
+SELECT COUNT(*) FROM t WHERE e=7;
+COUNT(*)
+1
+# ---- UPDATE onto a value another transaction is inserting ----
+BEGIN;
+UPDATE t SET e=9 WHERE id=1;
+BEGIN;
+INSERT INTO t VALUES (3,9);
+COMMIT;
+COMMIT;
+Got one of the listed errors
+SELECT * FROM t ORDER BY id;
+id	e
+1	7
+3	9
+# ---- autocommit inserts of the same value race too ----
+BEGIN;
+INSERT INTO t VALUES (4,11);
+INSERT INTO t VALUES (5,11);
+COMMIT;
+Got one of the listed errors
+SELECT * FROM t ORDER BY id;
+id	e
+1	7
+3	9
+5	11
+# ---- different values do not conflict ----
+BEGIN;
+INSERT INTO t VALUES (6,12);
+BEGIN;
+INSERT INTO t VALUES (7,13);
+COMMIT;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	e
+1	7
+3	9
+5	11
+6	12
+7	13
+CHECK TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+DROP TABLE t;
+# Done.
