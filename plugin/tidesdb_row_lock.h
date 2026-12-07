@@ -112,10 +112,11 @@ void tdb_row_lock_destroy();
    Re-entrant (returns 0 immediately if already held by `trx`).
    Blocks via mysql_cond_wait when contended. The H-1 fix re-runs the
    deadlock walker on each wake-up. */
-/* `contended`, if given, is set when another transaction held the lock, so
-   the row may have changed since the caller's snapshot was taken. */
+/* `acquired`, if given, is set when this call took the lock, with or without
+   waiting, rather than finding it already held by `trx`: the row may have
+   changed since the caller's snapshot was taken. */
 int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd,
-                     bool *contended = nullptr);
+                     bool *acquired = nullptr);
 
 /* Release all row locks held by `trx`. Called from
    tidesdb_commit / tidesdb_rollback / tidesdb_close_connection. */

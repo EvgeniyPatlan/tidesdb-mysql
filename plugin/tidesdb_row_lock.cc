@@ -135,9 +135,9 @@ bool tdb_lock_would_deadlock(tidesdb_trx_t *requestor, tdb_row_lock_t *target_lo
   and removes the data races that the old code had when traversing pointers
   in unrelated partitions.
 */
-int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, bool *contended)
+int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, bool *acquired)
 {
-    if (contended) *contended = false;
+    if (acquired) *acquired = false;
     if (!lock_partitions || !trx) return 0;
 
     uint part_idx = tdb_lock_part(key, len);
@@ -164,6 +164,7 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, b
     if (lock->owner_txn_id.load(std::memory_order_relaxed) == 0)
     {
         lock->owner_txn_id.store(trx->lock_txn_id, std::memory_order_release);
+        if (acquired) *acquired = true;
         lock->owner_trx.store(trx, std::memory_order_release);
         lock->held_next = trx->held_locks_head;
         trx->held_locks_head = lock;
@@ -174,7 +175,6 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, b
     /* Owned by someone else -- publish our wait intent so concurrent deadlock
        walks that traverse through this trx can see what we're waiting on,
        then drop the mutex to run the walk without blocking our partition. */
-    if (contended) *contended = true;
     trx->waiting_on.store(lock, std::memory_order_release);
     mysql_mutex_unlock(&part->mutex);
 
@@ -195,6 +195,7 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, b
     if (lock->owner_txn_id.load(std::memory_order_relaxed) == 0)
     {
         lock->owner_txn_id.store(trx->lock_txn_id, std::memory_order_release);
+        if (acquired) *acquired = true;
         lock->owner_trx.store(trx, std::memory_order_release);
         lock->held_next = trx->held_locks_head;
         trx->held_locks_head = lock;
@@ -253,6 +254,7 @@ int row_lock_acquire(tidesdb_trx_t *trx, const uchar *key, uint len, THD *thd, b
 
     /* We claim the lock */
     lock->owner_txn_id.store(trx->lock_txn_id, std::memory_order_release);
+    if (acquired) *acquired = true;
     lock->owner_trx.store(trx, std::memory_order_release);
     lock->held_next = trx->held_locks_head;
     trx->held_locks_head = lock;
