@@ -65,8 +65,12 @@ Bundles **TidesDB v10.2.2**, unpatched.
 - **With `tidesdb_pessimistic_locking=ON`, a transaction that has already
   written** can still fail at `COMMIT` with a conflict where InnoDB would wait
   and succeed.
-- **SSTables beyond the open-file budget stall reads and compaction**
-  (tidesdb/tidesdb#708), as in 0.6.1.
+- **An open-file budget below the SSTable count** (`tidesdb_max_open_sstables`
+  lowered from its default of 4096) makes reads time out and can make
+  `CREATE INDEX` fail
+  ([#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35)). The
+  complete stall reported in #12 no longer reproduces, on v0.6.1 or v0.6.2.
+  See KNOWN-ISSUES.md.
 
 ## [0.6.1] — TidesDB 10.2.1
 

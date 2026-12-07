@@ -3,20 +3,21 @@
 This document tracks defects we've confirmed in the bundled TidesDB engine
 that affect `tidesdb-mysql` users.
 
-## Current: bundled on TidesDB v10.2.2 — no patches carried, three issues open
+## Current: bundled on TidesDB v10.2.2 — no patches carried, two issues open
 
 As of release **v0.6.2** the engine is pinned to **TidesDB v10.2.2**, unpatched.
 The v0.5.0 patch and the bulk-loader issue below are both resolved by the
 engine's move from a fingerprint reservation table to exact per-key claims in
 v10.1.0. Their write-ups are kept as a record.
 
-Three issues are **open**:
-- once the live SSTable count passes `tidesdb_max_open_sstables`, reads and
-  compaction stall;
+Two issues are **open**:
 - a failed statement of 500 or more rows inside a transaction cannot be fully
   undone;
 - with `tidesdb_pessimistic_locking=ON`, a transaction that has already
   written can still fail at `COMMIT` where InnoDB would succeed.
+
+Setting `tidesdb_max_open_sstables` below the live SSTable count is a
+**limitation**, not a stall any more; see the section on the open-file budget.
 
 ### OPEN: a failed statement of 500+ rows inside a transaction is not fully undone
 
@@ -34,41 +35,46 @@ told, so `COMMIT` reports the failure instead of success.
 fewer than 500 rows, or run them outside an explicit transaction.
 
 
-### OPEN: SSTables beyond the open-file budget stall reads and compaction
+### LIMITATION: an open-file budget below the SSTable count slows reads and can fail index builds
 
-**Severity:** high when hit; throughput collapses to near zero and does not
-recover by itself. **Status:** upstream,
-[tidesdb/tidesdb#708](https://github.com/tidesdb/tidesdb/issues/708); mitigated
-plugin-side by a larger default budget. Reported as
-[#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12).
+**Status:** the stall reported in
+[#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12) no longer
+reproduces (closed). With the default budget nothing below applies. Index
+builds failing is tracked as
+[#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35).
 
-**Symptom.** Throughput drops to a few transactions per second and stays there.
-Clients see `ER_LOCK_WAIT_TIMEOUT` (1205) on plain reads; the SSTable count
-stops falling because compaction jobs keep failing and being re-planned.
-
-**Mechanism.** Every SSTable, value-log and WAL file a reader or a compaction
-job opens goes through one budget of file descriptors,
-`tidesdb_max_open_sstables`. A compaction job opens all of its inputs and holds
-them; if one input cannot get a slot within about 50 ms, the whole job fails
-with `TDB_ERR_IO` and is planned again. Once the live SSTable count is well
-above the budget, jobs keep failing, SSTables are not merged away, and readers
-wait on the same budget until they time out.
+Every SSTable, value-log and WAL file a reader or a compaction job opens goes
+through one budget of file descriptors, `tidesdb_max_open_sstables`. Up to
+v0.6.0, once the live SSTable count was well above the budget, compaction jobs
+kept failing for lack of slots, nothing was merged away, and throughput
+collapsed to near zero for good. Upstream also fixed compaction in that state
+in TidesDB v10.2.2
+([tidesdb/tidesdb#708](https://github.com/tidesdb/tidesdb/issues/708)).
 
 **Measured** (sysbench `oltp_read_write`, 16 tables x 1M rows, 64 threads,
-binary log on, about 950 SSTables, 10 minutes each):
+binary log on, the same data directory with about 950 SSTables, 10 minutes
+each):
 
-| budget | throughput | lock-wait timeouts |
+| release, budget | throughput | lock-wait timeouts |
 |---|---|---|
-| 256 (the v0.5.0 default) | 0.84 tps | 12,693 |
-| 4096 (the v0.6.0 default) | kept running | 0 |
+| v0.5.0, 256 | 0.84 tps, stalled | 12,693 |
+| v0.6.1, 256 | 26.9 tps | about 77 per second |
+| v0.6.2, 256 | 26.1 tps | about 72 per second |
+| v0.6.2, 4096 (the default since v0.6.0) | 152.3 tps | 2 in total |
 
-v10.2.1 behaves the same at 256 (0.91 tps).
+v0.6.1 already behaved like v0.6.2 here, so the recovery cannot be credited
+to TidesDB v10.2.2 alone.
 
-**Mitigation.** v0.6.0 raises the default to 4096 (still reduced to fit
-`open_files_limit`). Keep the budget above the SSTable count you expect, and
-raise `open_files_limit` to match: for example
-`tidesdb_max_open_sstables=16384` with `open_files_limit=65535`. Watch the
-count with `find <datadir>/.tidesdb -name '*.klog' | wc -l`.
+**What still happens with a budget below the SSTable count:**
+- Reads wait for a file slot and time out with `ER_LOCK_WAIT_TIMEOUT` (1205),
+  and throughput is a fraction of normal.
+- `CREATE INDEX` / `ADD INDEX` can fail with `ER_INTERNAL_ERROR`. During a
+  sysbench load at budget 256, 10 of 16 index builds failed (#35).
+
+**Keep the budget above the SSTable count.** The default of 4096 (still reduced
+to fit `open_files_limit`) covers this workload. For more SSTables, raise both,
+for example `tidesdb_max_open_sstables=16384` with `open_files_limit=65535`.
+Watch the count with `find <datadir>/.tidesdb -name '*.klog' | wc -l`.
 
 ### Write conflicts are reported, not hidden: behaviour since the #24 fix
 
