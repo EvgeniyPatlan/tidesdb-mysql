@@ -2,6 +2,72 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.2] — TidesDB 10.2.2
+
+**Upgrade if you rely on `UNIQUE` or `PRIMARY KEY` constraints, or on
+transactions that keep going after an error.** v0.6.1 and earlier could store
+duplicate keys and could commit a transaction with part of its work missing.
+A drop-in upgrade from v0.6.1: the on-disk format is unchanged.
+
+Bundles **TidesDB v10.2.2**, unpatched.
+
+### Fixed
+
+- **`UPDATE` did not check `PRIMARY KEY` or `UNIQUE` constraints.**
+  `UPDATE t SET e = 1 WHERE id = 2` could give a row another row's `UNIQUE`
+  value, and `UPDATE t SET id = 1 WHERE id = 2` moved the row onto another
+  row's primary key and silently overwrote that row. Both now fail with
+  `ER_DUP_ENTRY`, as on InnoDB.
+- **A multi-row `INSERT` accepted duplicate `UNIQUE` values within itself**,
+  such as `INSERT INTO t VALUES (3,5),(4,5)`. The second row is now rejected.
+- **Concurrent `INSERT`s could violate a `UNIQUE` secondary index**
+  ([#25](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/25)). Two
+  transactions that inserted the same value under different primary keys both
+  committed. The second commit now fails with a retryable conflict error.
+- **A failed statement inside a transaction rolled back the whole
+  transaction, and `COMMIT` still reported success.** After, for example, a
+  duplicate-key error inside `BEGIN ... COMMIT`, every earlier write of the
+  transaction was gone, while the binary log still held them. Only the failed
+  statement is now undone, as on InnoDB. A deadlock still rolls back the whole
+  transaction and releases its locks.
+- **With `tidesdb_pessimistic_locking=ON`, a locking write could read a stale
+  row and fail at `COMMIT`.** When another transaction committed the row and
+  released its lock just before this one asked for it, the write read the old
+  version and the commit failed with error 1180. The transaction now reads the
+  latest committed row whenever it takes a lock, as long as it has not written
+  yet.
+- **A two-phase commit during a backup** (binary log on, or `XA COMMIT`) could
+  fail after the binary log had the commit, leaving the transaction prepared
+  and in doubt until restart. TidesDB v10.2.2 holds such commits back while a
+  backup runs, and the plugin now retries them.
+
+### Changed
+
+- **TidesDB v10.2.2** refuses to run as root. The Docker image already runs
+  `mysqld` as the `mysql` user. If you run `mysqld` as root yourself, start it
+  with `--user=mysql`; the plugin now logs this plainly instead of an error
+  number.
+
+### Validation
+
+- MTR with binlog on and off, plus the ASAN job, all pass on the release
+  commit.
+- HammerDB crash-recovery and 100-warehouse throughput gates on the release
+  image: both PASS, and `checkschema` passes TPC-C conditions 1–4 after each.
+- A v0.6.1 data directory opens in place with identical contents. See
+  `docs/v10.2.2-validation-report.md`.
+
+### Known issues
+
+- **A failed statement of 500 or more rows inside `BEGIN` cannot be fully
+  undone.** Such a statement commits in batches, so its earlier batches stay
+  and the transaction is rolled back as before 0.6.2.
+- **With `tidesdb_pessimistic_locking=ON`, a transaction that has already
+  written** can still fail at `COMMIT` with a conflict where InnoDB would wait
+  and succeed.
+- **SSTables beyond the open-file budget stall reads and compaction**
+  (tidesdb/tidesdb#708), as in 0.6.1.
+
 ## [0.6.1] — TidesDB 10.2.1
 
 **Upgrade if you write to the same rows from more than one connection.** v0.5.0
