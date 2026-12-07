@@ -1,0 +1,87 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# With tidesdb_pessimistic_locking=ON, a write that takes a row lock must see
+# the row's latest committed version, as in InnoDB, whether or not it had to
+# wait for the lock. The snapshot is taken when the statement opens its
+# tables (or by an earlier statement of the transaction), so a peer can
+# commit the row after that and release its lock before this statement asks
+# for it. The lock is then free, and the write used to run on the stale
+# snapshot and fail at COMMIT with a deadlock error. It showed up as a rare
+# failure of tidesdb_tpcc_contention under ASAN.
+#
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1,0),(2,0);
+
+connect (conA, localhost, root,,);
+connect (conB, localhost, root,,);
+
+--echo # ---- an earlier locking read leaves conB's snapshot behind ----
+connection conB;
+BEGIN;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection conA;
+UPDATE t SET v = v + 1 WHERE id = 1;
+connection conB;
+UPDATE t SET v = v + 1 WHERE id = 1;
+SELECT * FROM t WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- same, with a locking read of the row ----
+BEGIN;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection conA;
+UPDATE t SET v = v + 1 WHERE id = 1;
+connection conB;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- DELETE, and INSERT of a key the peer just deleted ----
+BEGIN;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection conA;
+DELETE FROM t WHERE id = 1;
+connection conB;
+INSERT INTO t VALUES (1, 100);
+COMMIT;
+BEGIN;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection conA;
+UPDATE t SET v = v + 1 WHERE id = 1;
+connection conB;
+DELETE FROM t WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- a lock the transaction already holds: no refresh needed ----
+BEGIN;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+UPDATE t SET v = v + 1 WHERE id = 2;
+SELECT * FROM t WHERE id = 2;
+COMMIT;
+
+--echo # ---- the contended case still waits, then sees the committed row ----
+connection conA;
+BEGIN;
+UPDATE t SET v = v + 10 WHERE id = 2;
+connection conB;
+BEGIN;
+send UPDATE t SET v = v + 1 WHERE id = 2;
+connection conA;
+let $wait_condition= SELECT COUNT(*) = 1 FROM performance_schema.threads WHERE PROCESSLIST_INFO = 'UPDATE t SET v = v + 1 WHERE id = 2';
+--source include/wait_condition.inc
+COMMIT;
+connection conB;
+reap;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+disconnect conA;
+disconnect conB;
+connection default;
+DROP TABLE t;
+--source suite/tidesdb/include/cleanup_tidesdb.inc
+--echo # Done.

@@ -1866,7 +1866,7 @@ static tidesdb_isolation_level_t resolve_effective_isolation(THD *thd,
        through a secondary index or a scan at READ_COMMITTED silently lost
        updates (#24). On TidesDB 10.1+ SNAPSHOT claims exact keys, so it no
        longer reports the false conflicts this mapping was first added for;
-       after a contended lock, tdb_refresh_after_lock_wait gives a transaction
+       after each row lock, tdb_refresh_after_row_lock gives a transaction
        that has not written yet a fresh snapshot. */
     if (srv_pessimistic_locking)
         return TDB_ISOLATION_READ_COMMITTED;
@@ -2270,7 +2270,7 @@ static bool tdb_trx_txn_state(const tidesdb_trx_t *trx, tidesdb_txn_state_t *out
   that can be wrong.
 */
 static void tdb_xa_tc_forget_thd(THD *thd); /* XA prepared-in-TC marker, defined below */
-static int tdb_refresh_after_lock_wait(tidesdb_trx_t *trx); /* defined below */
+static int tdb_refresh_after_row_lock(tidesdb_trx_t *trx); /* defined below */
 static void tdb_trx_clear_xa_tables(tidesdb_trx_t *trx);   /* defined below */
 
 static int tidesdb_prepare(handlerton *, THD *thd, bool all)
@@ -6341,9 +6341,9 @@ int ha_tidesdb::write_row(uchar *buf)
        format used by index_read_map() for lock acquisition. */
     if (unlikely(srv_pessimistic_locking) && share->has_user_pk && trx)
     {
-        bool contended = false;
-        int lrc = row_lock_acquire(trx, pk, pk_len, cached_thd_, &contended);
-        if (!lrc && contended) lrc = tdb_refresh_after_lock_wait(trx);
+        bool acquired = false;
+        int lrc = row_lock_acquire(trx, pk, pk_len, cached_thd_, &acquired);
+        if (!lrc && acquired) lrc = tdb_refresh_after_row_lock(trx);
         if (lrc)
         {
             tmp_restore_column_map(table->read_set, old_map);
@@ -6351,8 +6351,8 @@ int ha_tidesdb::write_row(uchar *buf)
         }
     }
 
-    /* Marked dirty only after the row lock: a refresh after a contended lock
-       is allowed only while the transaction holds no writes. The refresh may
+    /* Marked dirty only after the row lock: the refresh after a row lock is
+       allowed only while the transaction holds no writes. The refresh may
        also restart the transaction, so read the handle afterwards. */
     tidesdb_txn_t *txn = stmt_txn;
     {
@@ -6937,9 +6937,10 @@ int ha_tidesdb::index_read_map(uchar *buf, const uchar *key, key_part_map keypar
                     tidesdb_trx_t *trx = cached_trx_;
                     if (trx)
                     {
-                        bool contended = false;
-                        int lrc = row_lock_acquire(trx, comp_key, comp_len, cached_thd_, &contended);
-                        if (!lrc && contended) lrc = tdb_refresh_after_lock_wait(trx);
+                        bool acquired = false;
+                        int lrc =
+                            row_lock_acquire(trx, comp_key, comp_len, cached_thd_, &acquired);
+                        if (!lrc && acquired) lrc = tdb_refresh_after_row_lock(trx);
                         if (lrc) DBUG_RETURN(lrc);
                     }
                 }
@@ -10186,12 +10187,17 @@ int ha_tidesdb::extra(enum ha_extra_function operation)
   all handler objects on this connection).  The txn spans the entire
   BEGIN...COMMIT block, not just one statement.
 */
-/* After waiting for a row lock, the holder may have committed a newer version
-   of the row than our snapshot can see; reading the old one and writing over
-   it would be a write-write conflict at commit. While the transaction has
-   written nothing, start it again for a fresh snapshot, so a contended row
-   lock behaves like InnoDB's (wait, then see the committed row) instead of
-   failing with a conflict. Once it holds writes, the conflict check decides. */
+/* Once a row lock is held, another transaction may already have committed a
+   newer version of the row than our snapshot can see; reading the old one and
+   writing over it would be a write-write conflict at commit. That happens
+   after waiting for the lock, and also without waiting: the snapshot is taken
+   when the statement opens its tables (or by an earlier statement of the
+   transaction), and a peer can commit the row and release its lock before we
+   ask for it. While the transaction has written nothing, start it again for a
+   fresh snapshot, so a locking write sees the latest committed row as in
+   InnoDB instead of failing at commit. It runs only when the lock is newly
+   taken: a lock the transaction already held kept the row from changing.
+   Once the transaction holds writes, the conflict check decides. */
 void ha_tidesdb::stmt_repoint(tidesdb_trx_t *trx, tidesdb_txn_t *from, tidesdb_txn_t *to)
 {
     for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)
@@ -10208,7 +10214,7 @@ bool ha_tidesdb::stmt_iterators_open(tidesdb_trx_t *trx)
     return false;
 }
 
-static int tdb_refresh_after_lock_wait(tidesdb_trx_t *trx)
+static int tdb_refresh_after_row_lock(tidesdb_trx_t *trx)
 {
     /* A reset detaches the transaction's iterators; a statement still
        scanning with one (a join, a multi-row UPDATE) keeps its snapshot, and
