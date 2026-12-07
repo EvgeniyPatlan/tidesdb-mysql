@@ -1,0 +1,51 @@
+--source include/have_debug.inc
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# ADD INDEX must either index every row or fail (#35). It used to fail with
+# ER_INTERNAL_ERROR as soon as the open-file budget was busy, and other
+# failed engine calls (a read, a put, a batch commit, the re-seek after a
+# batch) were skipped, so the ALTER could succeed with rows missing from
+# the new index.
+#
+# Debug-only: the faults are injected at the engine calls of the build.
+#
+
+call mtr.add_suppression("\\[TIDESDB\\] inplace ADD INDEX: .* failed");
+
+CREATE TABLE t (id INT PRIMARY KEY, k INT, u INT) ENGINE=TIDESDB;
+SET SESSION cte_max_recursion_depth = 2000;
+INSERT INTO t WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000)
+  SELECT n, n % 37, n FROM s;
+
+--echo # ---- the budget is busy for a moment: the build waits and completes ----
+SET SESSION debug = '+d,tidesdb_index_build_locked_brief';
+ALTER TABLE t ADD INDEX k (k), ALGORITHM = INPLACE;
+SET SESSION debug = '-d,tidesdb_index_build_locked_brief';
+SELECT COUNT(*) FROM t FORCE INDEX (k) WHERE k >= 0;
+
+--echo # ---- the budget stays busy: a retryable error, and no index ----
+SET SESSION lock_wait_timeout = 1;
+SET SESSION debug = '+d,tidesdb_index_build_locked';
+--error ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t ADD INDEX u (u), ALGORITHM = INPLACE;
+SET SESSION debug = '-d,tidesdb_index_build_locked';
+SET SESSION lock_wait_timeout = DEFAULT;
+SELECT COUNT(*) FROM information_schema.statistics
+  WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'u';
+
+--echo # ---- a read fails midway: the ALTER fails instead of a partial index ----
+SET SESSION debug = '+d,tidesdb_index_build_io_midway';
+--error ER_INTERNAL_ERROR
+ALTER TABLE t ADD INDEX u (u), ALGORITHM = INPLACE;
+SET SESSION debug = '-d,tidesdb_index_build_io_midway';
+SELECT COUNT(*) FROM information_schema.statistics
+  WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'u';
+
+--echo # ---- without faults the same ALTER indexes every row ----
+ALTER TABLE t ADD UNIQUE INDEX u (u), ALGORITHM = INPLACE;
+SELECT COUNT(*) FROM t FORCE INDEX (u) WHERE u >= 0;
+CHECK TABLE t;
+
+DROP TABLE t;
+--source suite/tidesdb/include/cleanup_tidesdb.inc
+--echo # Done.

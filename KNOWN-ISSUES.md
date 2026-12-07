@@ -35,13 +35,14 @@ told, so `COMMIT` reports the failure instead of success.
 fewer than 500 rows, or run them outside an explicit transaction.
 
 
-### LIMITATION: an open-file budget below the SSTable count slows reads and can fail index builds
+### LIMITATION: an open-file budget below the SSTable count slows reads and index builds
 
 **Status:** the stall reported in
 [#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12) no longer
 reproduces (closed). With the default budget nothing below applies. Index
-builds failing is tracked as
-[#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35).
+builds no longer fail here; they wait
+([#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35), fixed after
+v0.6.2).
 
 Every SSTable, value-log and WAL file a reader or a compaction job opens goes
 through one budget of file descriptors, `tidesdb_max_open_sstables`. Up to
@@ -68,8 +69,14 @@ to TidesDB v10.2.2 alone.
 **What still happens with a budget below the SSTable count:**
 - Reads wait for a file slot and time out with `ER_LOCK_WAIT_TIMEOUT` (1205),
   and throughput is a fraction of normal.
-- `CREATE INDEX` / `ADD INDEX` can fail with `ER_INTERNAL_ERROR`. During a
-  sysbench load at budget 256, 10 of 16 index builds failed (#35).
+- `CREATE INDEX` / `ADD INDEX` waits for file slots, up to the session's
+  `lock_wait_timeout` (KILL ends it), and then fails with the retryable
+  `ER_LOCK_WAIT_TIMEOUT`. Each build holds all of its table's SSTables open
+  while it scans, so concurrent builds take turns. A table with more SSTables
+  than the whole budget cannot be indexed at all; the build says so at once.
+  In v0.6.2 and earlier these builds failed with `ER_INTERNAL_ERROR` instead:
+  10 of 16 during a sysbench load at budget 256, all 16 completing with the
+  fix (#35).
 
 **Keep the budget above the SSTable count.** The default of 4096 (still reduced
 to fit `open_files_limit`) covers this workload. For more SSTables, raise both,
