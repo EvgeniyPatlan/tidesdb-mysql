@@ -1,0 +1,131 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# A statement that fails inside BEGIN ... COMMIT must undo only its own writes.
+# TidesDB rolled back the whole transaction instead, and the session went on
+# in a fresh one: the earlier statements' rows were gone, yet COMMIT reported
+# success. InnoDB keeps them.
+#
+
+CREATE TABLE t (id INT PRIMARY KEY, v TINYINT) ENGINE=TIDESDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=TIDESDB;
+
+--echo # ---- a failed INSERT keeps the statements before it ----
+BEGIN;
+INSERT INTO t VALUES (1,1);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (1,2);
+SELECT * FROM t ORDER BY id;
+INSERT INTO t VALUES (2,2);
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- the rows a failed multi-row INSERT wrote before failing are undone ----
+BEGIN;
+INSERT INTO t VALUES (10,10),(11,11);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (12,12),(13,13),(10,0);
+SELECT * FROM t WHERE id >= 10 ORDER BY id;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- a multi-row UPDATE failing halfway is undone, the rest kept ----
+BEGIN;
+INSERT INTO t VALUES (20,100),(21,120);
+--error ER_WARN_DATA_OUT_OF_RANGE
+UPDATE t SET v = v + 10 WHERE id >= 20 ORDER BY id;
+SELECT * FROM t WHERE id >= 20 ORDER BY id;
+COMMIT;
+SELECT * FROM t WHERE id >= 20 ORDER BY id;
+
+--echo # ---- a failing read does not discard the transaction ----
+BEGIN;
+INSERT INTO t VALUES (30,30);
+--error ER_SUBQUERY_NO_1_ROW
+SELECT * FROM t WHERE id = (SELECT id FROM t WHERE id > 0);
+COMMIT;
+SELECT * FROM t WHERE id = 30;
+
+--echo # ---- writes to another table survive a failure in this one ----
+BEGIN;
+INSERT INTO u VALUES (1),(2);
+INSERT INTO t VALUES (40,40);
+--error ER_DUP_ENTRY
+INSERT INTO u VALUES (3),(1);
+COMMIT;
+SELECT * FROM u ORDER BY id;
+SELECT * FROM t WHERE id = 40;
+
+--echo # ---- the first write of the transaction fails ----
+BEGIN;
+--error ER_DUP_ENTRY
+INSERT INTO u VALUES (50),(50);
+INSERT INTO u VALUES (51);
+COMMIT;
+SELECT * FROM u WHERE id >= 50 ORDER BY id;
+
+--echo # ---- INSERT ... SELECT failing with the source scan still open ----
+DELETE FROM u;
+INSERT INTO u SELECT id FROM t;
+BEGIN;
+INSERT INTO u VALUES (1000);
+--error ER_DUP_ENTRY
+INSERT INTO u SELECT id + 1 FROM u ORDER BY id;
+SELECT COUNT(*), MAX(id) FROM u;
+COMMIT;
+SELECT COUNT(*), MAX(id) FROM u;
+
+--echo # ---- a large transaction keeps everything before the failure ----
+CREATE TABLE big (id INT PRIMARY KEY, pad VARCHAR(50)) ENGINE=TIDESDB;
+BEGIN;
+INSERT INTO big SELECT seq, REPEAT('x', 50) FROM (WITH RECURSIVE s(seq) AS (SELECT 1 UNION ALL SELECT seq + 1 FROM s WHERE seq < 300) SELECT seq FROM s) q;
+--error ER_DUP_ENTRY
+INSERT INTO big VALUES (301,'a'),(150,'b');
+INSERT INTO big VALUES (302,'c');
+COMMIT;
+SELECT COUNT(*), MIN(id), MAX(id) FROM big;
+DROP TABLE big;
+
+--echo # ---- ROLLBACK after a failed statement still undoes everything ----
+BEGIN;
+INSERT INTO t VALUES (60,60);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (61,61),(60,0);
+ROLLBACK;
+SELECT COUNT(*) FROM t WHERE id >= 60;
+
+--echo # ---- with user savepoints ----
+BEGIN;
+INSERT INTO t VALUES (70,70);
+SAVEPOINT s1;
+INSERT INTO t VALUES (71,71);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (72,72),(71,0);
+INSERT INTO t VALUES (73,73);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t VALUES (74,74);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (74,0);
+RELEASE SAVEPOINT s1;
+COMMIT;
+SELECT * FROM t WHERE id >= 70 ORDER BY id;
+
+--echo # ---- autocommit=0 behaves the same ----
+SET autocommit = 0;
+INSERT INTO t VALUES (80,80);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (81,81),(80,0);
+INSERT INTO t VALUES (82,82);
+COMMIT;
+SET autocommit = 1;
+SELECT * FROM t WHERE id >= 80 ORDER BY id;
+
+--echo # ---- an autocommit statement that fails still leaves nothing ----
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (90,90),(90,0);
+SELECT COUNT(*) FROM t WHERE id = 90;
+
+CHECK TABLE t, u;
+DROP TABLE t, u;
+
+--source suite/tidesdb/include/cleanup_tidesdb.inc
+--echo # Done.

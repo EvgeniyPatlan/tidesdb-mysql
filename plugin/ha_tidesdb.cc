@@ -168,7 +168,21 @@ PSI_rwlock_key g_trx_lifecycle_lock_key;
   (1213) and can retry in its own retry loop, instead of seeing the opaque
   HA_ERR_GENERIC / ER_GET_ERRNO 1030.
 */
+static int tdb_rc_to_ha_code(int rc, const char *ctx);
+
+/* As InnoDB does for its deadlocks: an error that tells the client to retry
+   the whole transaction must also end it. The server does not roll a
+   transaction back for HA_ERR_LOCK_DEADLOCK by itself; it only rolls back the
+   statement, which keeps the earlier statements' writes and row locks -- a
+   deadlock victim would go on holding the locks its peer waits for. */
 static int tdb_rc_to_ha(int rc, const char *ctx)
+{
+    const int ha = tdb_rc_to_ha_code(rc, ctx);
+    if (ha == HA_ERR_LOCK_DEADLOCK && current_thd) thd_mark_transaction_to_rollback(current_thd, 1);
+    return ha;
+}
+
+static int tdb_rc_to_ha_code(int rc, const char *ctx)
 {
     switch (rc)
     {
@@ -2274,7 +2288,7 @@ static int tidesdb_prepare(handlerton *, THD *thd, bool all)
     /* Release any active stmt savepoint before commit (TidesDB requires this). */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 
@@ -2301,6 +2315,7 @@ static int tidesdb_prepare(handlerton *, THD *thd, bool all)
         tidesdb_txn_rollback(trx->txn);
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
         trx->dirty = false;
         trx->stmt_savepoint_active = false;
         row_locks_release_all(trx);
@@ -2390,7 +2405,17 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
            The trade-off is a statement failure aborts the entire txn
            instead of undoing just that statement.  For OLTP this is
            acceptable since the client will retry the whole transaction
-           anyway after a conflict/error. */
+           anyway after a conflict/error.
+
+           That note predates TidesDB 10, where a savepoint only records the
+           write-set count. Writing statements now take one ("stmt", see
+           ha_tidesdb::mark_stmt_dirty), so a failed statement is undone on
+           its own; the statement succeeded, so let it go. */
+        if (trx->stmt_savepoint_active)
+        {
+            tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+            trx->stmt_savepoint_active = false;
+        }
         trx->stmt_was_dirty = false;
 
         /* Rows were written, so conflicts must be found in prepare. */
@@ -2408,6 +2433,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
     {
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
         trx->dirty = false;
         trx->stmt_savepoint_active = false;
         row_locks_release_all(trx);
@@ -2439,6 +2465,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
         tdb_xa_tc_forget_thd(thd);
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
         trx->dirty = false;
         trx->stmt_savepoint_active = false;
         row_locks_release_all(trx);
@@ -2449,7 +2476,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
        Savepoints must be explicitly released before txn_commit. */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 
@@ -2485,6 +2512,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
         }
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
     }
     else
     {
@@ -2492,6 +2520,7 @@ static int tidesdb_commit(handlerton *, THD *thd, bool all)
         tidesdb_txn_rollback(trx->txn);
         trx->txn_generation++;
         trx->needs_reset = true;
+        trx->stmt_was_dirty = false;
     }
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
@@ -2514,17 +2543,55 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
 
     if (!is_real_rollback)
     {
-        /* Statement-level rollback inside a multi-statement transaction.
-           Without per-statement savepoints (see tidesdb_commit note),
-           we fall through to full transaction rollback.  This is the
-           same behavior as many simple storage engines and is correct --
-           OLTP clients retry the entire transaction after any error. */
+        /* Statement-level rollback inside a multi-statement transaction: undo
+           this statement only. Rolling back the whole transaction here, as
+           this engine once did, lost the earlier statements' writes while the
+           session carried on in a fresh transaction, so a later COMMIT
+           reported success for a transaction that was half gone. Errors that
+           must end the transaction (deadlock, conflict) mark it for rollback
+           where they arise (tdb_rc_to_ha, row_lock_acquire), and the server
+           then calls this hook again with all=true. */
+        /* An engine transaction that is no longer active (aborted on a
+           conflict, expired) cannot go on: end it and tell the server. */
+        tidesdb_txn_state_t sst = TDB_TXN_STATE_ACTIVE;
+        const bool txn_gone = tdb_trx_txn_state(trx, &sst) && sst != TDB_TXN_STATE_ACTIVE;
+        if (!txn_gone && !trx->stmt_was_dirty)
+        {
+            /* The statement wrote nothing; there is nothing to undo. */
+            return 0;
+        }
+        if (!txn_gone && trx->stmt_savepoint_active)
+        {
+            /* The truncation frees write-set entries the statement's open
+               iterators may point into. */
+            ha_tidesdb::stmt_drop_iterators(trx);
+            int src = tidesdb_txn_rollback_to_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+            (void)tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+            trx->stmt_savepoint_active = false;
+            if (src == TDB_SUCCESS)
+            {
+                trx->dirty = trx->stmt_dirty_before;
+                trx->stmt_was_dirty = false;
+                return 0;
+            }
+            if (src != TDB_ERR_NOT_FOUND)
+                sql_print_warning(
+                    "[TIDESDB] statement rollback to savepoint failed (rc=%d); "
+                    "rolling back the whole transaction",
+                    src);
+        }
+        /* The engine transaction is gone, the savepoint is missing or it
+           could not be applied: the whole transaction goes, and the server is
+           told so. A bulk mid-statement commit (maybe_bulk_commit) inside
+           BEGIN has already made earlier writes durable; this cannot undo
+           those. */
+        thd_mark_transaction_to_rollback(thd, true);
     }
 
     /* We release any user-created savepoints before full rollback. */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 
@@ -2559,6 +2626,7 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
     }
     trx->txn_generation++;
     trx->needs_reset = true;
+    trx->stmt_was_dirty = false;
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
     row_locks_release_all(trx);
@@ -3041,6 +3109,7 @@ static void tidesdb_replace_native_trx(THD *thd, void *new_trx_arg, void **ptr_t
        start a fresh snapshot. */
     tidesdb_txn_rollback(trx->txn);
     trx->needs_reset = true;
+    trx->stmt_was_dirty = false;
     trx->txn_generation++;
     trx->dirty = false;
     trx->stmt_savepoint_active = false;
@@ -4406,6 +4475,9 @@ ha_tidesdb::ha_tidesdb(handlerton *hton, TABLE_SHARE *table_arg)
     memset(dup_iter_cache_, 0, sizeof(dup_iter_cache_));
     memset(dup_iter_txn_, 0, sizeof(dup_iter_txn_));
     memset(dup_iter_txn_gen_, 0, sizeof(dup_iter_txn_gen_));
+    memset(dup_iter_blind_, 0, sizeof(dup_iter_blind_));
+    memset(idx_written_txn_, 0, sizeof(idx_written_txn_));
+    memset(idx_written_gen_, 0, sizeof(idx_written_gen_));
 }
 
 /* ******************** free_dup_iter_cache ******************** */
@@ -4421,8 +4493,156 @@ void ha_tidesdb::free_dup_iter_cache()
             dup_iter_txn_[i] = NULL;
             dup_iter_txn_gen_[i] = 0;
         }
+        dup_iter_blind_[i] = false;
+        /* Forget the writes too: a ROLLBACK TO SAVEPOINT between statements
+           can take the transaction's writes to an index away without a new
+           generation, and an iterator built then has no overlay. So the first
+           iterator of each statement counts as blind. */
+        idx_written_txn_[i] = NULL;
+        idx_written_gen_[i] = 0;
     }
     dup_iter_count_ = 0;
+}
+
+/* ******************** UNIQUE secondary index enforcement ********************
+
+   A secondary-index entry is keyed by the index value followed by the
+   primary key, so two rows with the same UNIQUE value write different keys.
+   Three things keep the constraint:
+
+   1. check_unique_secondary() seeks the index value in the statement's
+      transaction and reports any entry belonging to another row. write_row
+      and update_row call it before they write anything.
+
+   2. The dup-check iterator is cached across the rows of a statement, and the
+      engine only overlays the transaction's own writes on an iterator built
+      after the transaction first wrote that column family. note_index_write()
+      drops a cached iterator that was built blind, so the next row of the same
+      statement sees the rows written before it (INSERT ... VALUES (1,5),(2,5)).
+
+   3. claim_unique_value() deletes the key made of the index value alone, in
+      the index's own column family. Nothing is ever stored at that key (real
+      entries carry the primary key after it), so readers see no change. But a
+      delete is a write: at SNAPSHOT and above -- every writing statement runs
+      there, see tdb_statement_isolation -- the engine claims each written key
+      at commit, first committer wins. Two transactions inserting the same
+      value concurrently, neither able to see the other's uncommitted row,
+      write the same claim key, and the second commit fails with a retryable
+      conflict instead of both committing a duplicate.
+
+   NULL never collides in a UNIQUE index, so a value with a NULL part is
+   neither checked nor claimed. */
+
+bool ha_tidesdb::is_unique_secondary(uint i) const
+{
+    if (share->has_user_pk && i == share->pk_index) return false;
+    if (i >= share->idx_cfs.size() || !share->idx_cfs[i]) return false;
+    if (share->idx_is_fts[i] || share->idx_is_spatial[i]) return false;
+    return (table->key_info[i].flags & HA_NOSAME) != 0;
+}
+
+bool ha_tidesdb::key_has_null(const KEY *ki, const uchar *record) const
+{
+    const my_ptrdiff_t ptrdiff = (my_ptrdiff_t)(record - table->record[0]);
+    for (uint p = 0; p < ki->user_defined_key_parts; p++)
+    {
+        const Field *f = ki->key_part[p].field;
+        if (f->is_nullable() && f->is_null(ptrdiff)) return true;
+    }
+    return false;
+}
+
+void ha_tidesdb::note_index_write(uint i)
+{
+    if (i >= MAX_KEY || !stmt_txn) return;
+    const uint64_t gen = cached_trx_ ? cached_trx_->txn_generation : 0;
+    idx_written_txn_[i] = stmt_txn;
+    idx_written_gen_[i] = gen;
+    if (dup_iter_cache_[i] && dup_iter_blind_[i])
+    {
+        tidesdb_iter_free(dup_iter_cache_[i]);
+        dup_iter_cache_[i] = NULL;
+        dup_iter_txn_[i] = NULL;
+        dup_iter_txn_gen_[i] = 0;
+        dup_iter_blind_[i] = false;
+        if (dup_iter_count_ > 0) dup_iter_count_--;
+    }
+}
+
+int ha_tidesdb::check_unique_secondary(uint i, const uchar *record, const uchar *self_pk,
+                                       uint self_pk_len)
+{
+    KEY *ki = &table->key_info[i];
+    if (key_has_null(ki, record)) return 0;
+
+    tidesdb_txn_t *txn = stmt_txn;
+    const uint64_t cur_gen = cached_trx_ ? cached_trx_->txn_generation : 0;
+
+    uchar idx_prefix[MAX_KEY_LENGTH + 2];
+    const uint idx_prefix_len =
+        make_comparable_key(ki, record, ki->user_defined_key_parts, idx_prefix);
+
+    /* Get or create the cached iterator. Invalidate it if the txn changed
+       (commit/reset frees the txn ops its overlay reads). */
+    tidesdb_iter_t *it = dup_iter_cache_[i];
+    if (it && (dup_iter_txn_[i] != txn || dup_iter_txn_gen_[i] != cur_gen))
+    {
+        tidesdb_iter_free(it);
+        it = NULL;
+        dup_iter_cache_[i] = NULL;
+        if (dup_iter_count_ > 0) dup_iter_count_--;
+    }
+    if (!it)
+    {
+        int irc = tdb_iter_new_r(txn, share->idx_cfs[i], &it);
+        if (irc != TDB_SUCCESS || !it)
+            /* Cannot skip the check safely; report the failure. */
+            return tdb_rc_to_ha(irc, "unique_check iter_new");
+        dup_iter_cache_[i] = it;
+        dup_iter_txn_[i] = txn;
+        dup_iter_txn_gen_[i] = cur_gen;
+        dup_iter_blind_[i] = !(idx_written_txn_[i] == txn && idx_written_gen_[i] == cur_gen);
+        dup_iter_count_++;
+    }
+
+    /* Walk the entries carrying this value; the row's own entry (UPDATE)
+       does not count. */
+    int src = tdb_iter_seek_r(it, idx_prefix, idx_prefix_len);
+    if (src != TDB_SUCCESS && src != TDB_ERR_NOT_FOUND)
+        return tdb_rc_to_ha(src, "unique_check seek"); /* fail closed */
+    for (; tidesdb_iter_valid(it); tidesdb_iter_next(it))
+    {
+        uint8_t *fk = NULL;
+        TdbFreeGuard fk_guard(&fk);
+        size_t fks = 0;
+        int krc = tidesdb_iter_key(it, &fk, &fks);
+        if (krc != TDB_SUCCESS) return tdb_rc_to_ha(krc, "unique_check iter_key");
+        if (fks < idx_prefix_len || memcmp(fk, idx_prefix, idx_prefix_len) != 0) break;
+
+        const size_t other_pk_len = fks - idx_prefix_len;
+        const uchar *other_pk = fk + idx_prefix_len;
+        if (other_pk_len == 0) continue; /* a claim key; never visible, but be safe */
+        if (self_pk && other_pk_len == self_pk_len && memcmp(other_pk, self_pk, self_pk_len) == 0)
+            continue;
+
+        if (other_pk_len <= ref_length) memcpy(dup_ref, other_pk, other_pk_len);
+        errkey = i;
+        last_dup_key_no_ = errkey; /* preserved for info(HA_STATUS_ERRKEY) */
+        return HA_ERR_FOUND_DUPP_KEY;
+    }
+    return 0;
+}
+
+int ha_tidesdb::claim_unique_value(uint i, const uchar *record)
+{
+    KEY *ki = &table->key_info[i];
+    if (key_has_null(ki, record)) return 0;
+    uchar claim[MAX_KEY_LENGTH + 2];
+    const uint claim_len = make_comparable_key(ki, record, ki->user_defined_key_parts, claim);
+    int rc = tidesdb_txn_delete_cf(stmt_txn, share->idx_cfs[i], claim, claim_len, false);
+    if (rc != TDB_SUCCESS) return tdb_rc_to_ha(rc, "unique_claim");
+    note_index_write(i);
+    return 0;
 }
 
 /* ******************** get_share ******************** */
@@ -4511,6 +4731,7 @@ uint ha_tidesdb::make_comparable_key(KEY *key_info, const uchar *record, uint nu
             if (data_len > data_space)
             {
                 uint overflow = MY_MIN(data_len - data_space, len_bytes);
+                bzero(out + pos, len_bytes); /* an overflow shorter than the area */
                 memcpy(out + pos, buf.ptr() + data_space, overflow);
                 pos += len_bytes;
             }
@@ -6134,11 +6355,13 @@ int ha_tidesdb::write_row(uchar *buf)
        is allowed only while the transaction holds no writes. The refresh may
        also restart the transaction, so read the handle afterwards. */
     tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-    if (trx)
     {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
+        int mrc = mark_stmt_dirty(trx);
+        if (mrc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(mrc);
+        }
     }
 
     /* We cache THDVAR lookups once per statement. */
@@ -6196,67 +6419,26 @@ int ha_tidesdb::write_row(uchar *buf)
        explicit session-level skip_unique_check should bypass this. */
     if (share->num_secondary_indexes > 0 && !cached_skip_unique_)
     {
-        /* trx already cached at top of write_row */
-        uint64_t cur_gen = trx ? trx->txn_generation : 0;
-
         for (uint i = 0; i < table->s->keys; i++)
         {
-            if (share->has_user_pk && i == share->pk_index) continue;
-            if (i >= share->idx_cfs.size() || !share->idx_cfs[i]) continue;
-            if (share->idx_is_fts[i] || share->idx_is_spatial[i]) continue;
-            if (!(table->key_info[i].flags & HA_NOSAME)) continue;
-
-            uchar idx_prefix[MAX_KEY_LENGTH];
-            uint idx_prefix_len = make_comparable_key(
-                &table->key_info[i], buf, table->key_info[i].user_defined_key_parts, idx_prefix);
-
-            /* We get or create cached dup-check iterator for this index.
-               Invalidate if the txn changed (commit/reset frees txn ops
-               that the iterator's MERGE_SOURCE_TXN_OPS depends on). */
-            tidesdb_iter_t *dup_iter = dup_iter_cache_[i];
-            if (dup_iter && (dup_iter_txn_[i] != txn || dup_iter_txn_gen_[i] != cur_gen))
+            if (!is_unique_secondary(i)) continue;
+            int crc = check_unique_secondary(i, buf, NULL, 0);
+            if (crc)
             {
-                tidesdb_iter_free(dup_iter);
-                dup_iter = NULL;
-                dup_iter_cache_[i] = NULL;
+                tmp_restore_column_map(table->read_set, old_map);
+                DBUG_RETURN(crc);
             }
-            if (!dup_iter)
+        }
+        /* Every check passed: claim the values so a concurrent insert of the
+           same value conflicts at commit (see claim_unique_value). */
+        for (uint i = 0; i < table->s->keys; i++)
+        {
+            if (!is_unique_secondary(i)) continue;
+            int crc = claim_unique_value(i, buf);
+            if (crc)
             {
-                {
-                    int irc = tdb_iter_new_r(txn, share->idx_cfs[i], &dup_iter);
-                    if (irc != TDB_SUCCESS || !dup_iter)
-                    {
-                        /* Iterator creation failed, thus cannot safely skip the
-                           uniqueness check or we risk silent UNIQUE violations.
-                           Propagate the error to the caller. */
-                        tmp_restore_column_map(table->read_set, old_map);
-                        DBUG_RETURN(tdb_rc_to_ha(irc, "write_row dup_iter_new"));
-                    }
-                }
-                dup_iter_cache_[i] = dup_iter;
-                dup_iter_txn_[i] = txn;
-                dup_iter_txn_gen_[i] = cur_gen;
-                dup_iter_count_++;
-            }
-
-            tdb_iter_seek_r(dup_iter, idx_prefix, idx_prefix_len);
-            if (tidesdb_iter_valid(dup_iter))
-            {
-                uint8_t *fk = NULL;
-                TdbFreeGuard fk_guard(&fk);
-                size_t fks = 0;
-                if (tidesdb_iter_key(dup_iter, &fk, &fks) == TDB_SUCCESS && fks >= idx_prefix_len &&
-                    memcmp(fk, idx_prefix, idx_prefix_len) == 0)
-                {
-                    /* We extract PK suffix from the index key for dup_ref */
-                    size_t dup_pk_len = fks - idx_prefix_len;
-                    if (dup_pk_len > 0 && dup_pk_len <= ref_length)
-                        memcpy(dup_ref, fk + idx_prefix_len, dup_pk_len);
-                    errkey = i;
-                    last_dup_key_no_ = errkey;  /* preserved for info(HA_STATUS_ERRKEY) */
-                    tmp_restore_column_map(table->read_set, old_map);
-                    DBUG_RETURN(HA_ERR_FOUND_DUPP_KEY);
-                }
+                tmp_restore_column_map(table->read_set, old_map);
+                DBUG_RETURN(crc);
             }
         }
     }
@@ -7358,6 +7540,72 @@ int ha_tidesdb::index_next_same(uchar *buf, const uchar *key, uint keylen)
 
 /* ******************** update_row (UPDATE) ******************** */
 
+/* UPDATE uniqueness: the new PK must not belong to another row, and a
+   changed UNIQUE value must not be held by another row. All checks run before
+   the first claim, so a failing row leaves nothing behind; then each changed
+   UNIQUE value is claimed (see claim_unique_value). */
+int ha_tidesdb::update_check_unique(const uchar *old_data, const uchar *new_data,
+                                    const uchar *old_pk, uint old_pk_len, const uchar *new_pk,
+                                    uint new_pk_len, bool pk_changed)
+{
+    if (pk_changed && share->has_user_pk)
+    {
+        uchar dk[DATA_KEY_BUF_LEN];
+        uint dk_len = build_data_key(new_pk, new_pk_len, dk);
+        uint8_t *val = NULL;
+        size_t val_len = 0;
+        int grc = tdb_txn_get_r(stmt_txn, share->cf, dk, dk_len, &val, &val_len);
+        if (grc == TDB_SUCCESS)
+        {
+            tidesdb_free(val);
+            errkey = share->pk_index;
+            last_dup_key_no_ = errkey;
+            memcpy(dup_ref, new_pk, new_pk_len);
+            return HA_ERR_FOUND_DUPP_KEY;
+        }
+        if (grc != TDB_ERR_NOT_FOUND) return tdb_rc_to_ha(grc, "update_row pk_dup_check");
+    }
+
+    if (share->num_secondary_indexes == 0) return 0;
+
+    bool claim[MAX_KEY] = {false};
+    bool any_claim = false;
+    for (uint i = 0; i < table->s->keys && i < MAX_KEY; i++)
+    {
+        if (!is_unique_secondary(i)) continue;
+        KEY *ki = &table->key_info[i];
+        bool touched = false;
+        for (uint p = 0; p < ki->user_defined_key_parts && !touched; p++)
+            touched = bitmap_is_set(table->write_set, ki->key_part[p].fieldnr - 1);
+        if (!touched) continue;
+        if (key_has_null(ki, new_data)) continue;
+
+        /* Same value as before (e.g. SET e = e): the row already holds it, so
+           nothing to check and nothing to claim. This also covers a PK-only
+           change: the value's visible entry still makes a concurrent insert
+           of it fail its own check. */
+        if (!key_has_null(ki, old_data))
+        {
+            uint old_len = make_comparable_key(ki, old_data, ki->user_defined_key_parts, upd_old_ik_);
+            uint new_len = make_comparable_key(ki, new_data, ki->user_defined_key_parts, upd_new_ik_);
+            if (old_len == new_len && memcmp(upd_old_ik_, upd_new_ik_, old_len) == 0) continue;
+        }
+
+        int crc = check_unique_secondary(i, new_data, old_pk, old_pk_len);
+        if (crc) return crc;
+        claim[i] = true;
+        any_claim = true;
+    }
+    if (!any_claim) return 0;
+    for (uint i = 0; i < table->s->keys && i < MAX_KEY; i++)
+    {
+        if (!claim[i]) continue;
+        int crc = claim_unique_value(i, new_data);
+        if (crc) return crc;
+    }
+    return 0;
+}
+
 int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
 {
     DBUG_ENTER("ha_tidesdb::update_row");
@@ -7434,11 +7682,13 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
         }
     }
     tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-    if (trx)
     {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
+        int mrc = mark_stmt_dirty(trx);
+        if (mrc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(mrc);
+        }
     }
 
     /* We populate THDVAR cache if not yet done this statement */
@@ -7452,6 +7702,21 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
 
     int rc;
     bool pk_changed = (old_pk_len != new_pk_len || memcmp(old_pk, new_pk, old_pk_len) != 0);
+
+    /* Uniqueness, checked before anything is written, as write_row does.
+       TidesDB put overwrites silently, so without this an UPDATE that moves a
+       row onto another row's PK replaces that row, and one that copies
+       another row's UNIQUE value duplicates it. */
+    if (!cached_skip_unique_)
+    {
+        int crc = update_check_unique(old_data, new_data, old_pk, old_pk_len, new_pk,
+                                      new_pk_len, pk_changed);
+        if (crc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(crc);
+        }
+    }
 
     /* We compute TTL when the table has TTL configured or the session overrides it.
        Uses cached_sess_ttl_ to avoid THDVAR + ha_thd() per row. */
@@ -7712,6 +7977,7 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
                 rc = tidesdb_txn_put(txn, share->idx_cfs[i], new_ik, new_ik_len, &tdb_empty_val,
                                      sizeof(tdb_empty_val), row_ttl);
                 if (rc != TDB_SUCCESS) goto err;
+                if (ki->flags & HA_NOSAME) note_index_write(i);
             }
         }
     }
@@ -7785,11 +8051,13 @@ int ha_tidesdb::delete_row(const uchar *buf)
         }
     }
     tidesdb_txn_t *txn = stmt_txn;
-    stmt_txn_dirty = true;
-    if (trx)
     {
-        trx->dirty = true;
-        trx->stmt_was_dirty = true;
+        int mrc = mark_stmt_dirty(trx);
+        if (mrc)
+        {
+            tmp_restore_column_map(table->read_set, old_map);
+            DBUG_RETURN(mrc);
+        }
     }
 
     /* We delete data row */
@@ -7919,6 +8187,9 @@ int ha_tidesdb::delete_row(const uchar *buf)
                     tmp_restore_column_map(table->read_set, old_map);
                     DBUG_RETURN(tdb_rc_to_ha(rc, "delete_row idx"));
                 }
+                /* REPLACE deletes the conflicting row and retries write_row
+                   in this statement: its uniqueness check must see this. */
+                if (ki->flags & HA_NOSAME) note_index_write(i);
             }
         }
     }
@@ -8157,6 +8428,9 @@ int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
 
     stmt_txn = trx->txn;
     trx->txn_generation++;
+    /* The commit ended the transaction the statement savepoint (and any user
+       savepoint) belonged to. */
+    trx->stmt_savepoint_active = false;
 
     for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_) h->scan_restore_position(trx);
     return 0;
@@ -8186,6 +8460,43 @@ void ha_tidesdb::stmt_unlink()
     }
     stmt_trx_ = NULL;
     stmt_next_ = NULL;
+}
+
+void ha_tidesdb::stmt_drop_iterators(tidesdb_trx_t *trx)
+{
+    for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)
+    {
+        if (h->scan_iter)
+        {
+            tidesdb_iter_free(h->scan_iter);
+            h->scan_iter = NULL;
+            h->scan_iter_cf_ = NULL;
+            h->scan_iter_txn_ = NULL;
+        }
+        h->free_dup_iter_cache();
+    }
+}
+
+/* The statement is about to write for the first time. Inside a
+   multi-statement transaction, mark the write set's position first, so that
+   if the statement fails, tidesdb_rollback undoes just this statement and the
+   transaction's earlier statements survive, as in InnoDB. A TidesDB 10
+   savepoint only records the write-set count, so this is cheap. */
+int ha_tidesdb::mark_stmt_dirty(tidesdb_trx_t *trx)
+{
+    stmt_txn_dirty = true;
+    if (!trx) return 0;
+    if (!trx->stmt_was_dirty && trx->txn &&
+        thd_test_options(cached_thd_ ? cached_thd_ : ha_thd(), OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
+    {
+        int rc = tidesdb_txn_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
+        if (rc != TDB_SUCCESS) return tdb_rc_to_ha(rc, "statement savepoint");
+        trx->stmt_dirty_before = trx->dirty;
+        trx->stmt_savepoint_active = true;
+    }
+    trx->dirty = true;
+    trx->stmt_was_dirty = true;
+    return 0;
 }
 
 void ha_tidesdb::stmt_forget_all(tidesdb_trx_t *trx)
@@ -10066,6 +10377,10 @@ int ha_tidesdb::begin_statement(THD *thd, bool write_lock)
        hash lookup on every row operation. */
     cached_thd_ = thd;
     cached_trx_ = trx;
+    /* The first table of a statement: nothing written by it yet. A savepoint
+       still marked (a statement whose end the engine never heard of) would
+       roll back too far; mark_stmt_dirty re-marks it at the first write. */
+    if (!trx->stmt_handlers) trx->stmt_was_dirty = false;
     stmt_link(trx);
     if (write_lock) tdb_trx_note_xa_table(thd, trx, table);
 
@@ -10104,7 +10419,7 @@ void ha_tidesdb::end_statement(THD *thd)
         scan_iter_cf_ = NULL;
         scan_iter_txn_ = NULL;
     }
-    if (dup_iter_count_ > 0) free_dup_iter_cache();
+    free_dup_iter_cache(); /* also forgets idx_written_*, see there */
 
     /* We bump update_time once per write-statement for information_schema.
        We use cached_time_ if available to avoid another time() syscall. */
@@ -10223,7 +10538,7 @@ static void tidesdb_flush_engine_txn_before_cf_mutation(THD *thd)
     /* Release any active stmt savepoint before commit (TidesDB requires this). */
     if (trx->stmt_savepoint_active)
     {
-        tidesdb_txn_release_savepoint(trx->txn, "stmt");
+        tidesdb_txn_release_savepoint(trx->txn, TDB_STMT_SAVEPOINT);
         trx->stmt_savepoint_active = false;
     }
 

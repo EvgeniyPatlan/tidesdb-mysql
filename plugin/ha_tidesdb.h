@@ -124,6 +124,11 @@ static constexpr uint SEC_IDX_KEY_BUF_LEN = (MAX_KEY_LENGTH * 2) + 2;
    and the in-memory query-MBR cache on the handler. */
 static constexpr uint SPATIAL_MBR_DIMS = 4;
 
+/* Engine savepoint marking the start of the current statement's writes in a
+   multi-statement transaction (see ha_tidesdb::mark_stmt_dirty). User
+   savepoint names are synthesized from pointers and never collide with it. */
+static constexpr const char TDB_STMT_SAVEPOINT[] = "stmt";
+
 /* CF naming */
 static constexpr const char CF_INDEX_INFIX[] = "__idx_";
 
@@ -560,6 +565,7 @@ struct tidesdb_trx_t
     bool dirty;                 /* true once any DML uses txn */
     bool stmt_savepoint_active; /* true while a "stmt" savepoint exists */
     bool stmt_was_dirty;        /* true if current stmt had writes */
+    bool stmt_dirty_before;     /* trx->dirty when the "stmt" savepoint was taken */
     bool needs_reset;           /* true after commit/rollback; cleared after txn_reset */
     bool has_savepoint;         /* a user SAVEPOINT exists; the txn must not be reset */
     tidesdb_isolation_level_t isolation_level; /* from first table opened */
@@ -642,6 +648,9 @@ class ha_tidesdb : public handler
   public:
     /* Detach every handler from trx->stmt_handlers, before trx is freed. */
     static void stmt_forget_all(tidesdb_trx_t *trx);
+    /* Free every iterator of the statement's handlers, before a rollback to
+       the statement savepoint truncates the write set they read. */
+    static void stmt_drop_iterators(tidesdb_trx_t *trx);
     /* True if any handler in trx's current statement holds an iterator. */
     static bool stmt_iterators_open(tidesdb_trx_t *trx);
     /* Point every handler in trx's statement from txn `from` to `to`. */
@@ -704,6 +713,16 @@ class ha_tidesdb : public handler
     tidesdb_txn_t *dup_iter_txn_[MAX_KEY]; /* txn each was created on */
     uint64_t dup_iter_txn_gen_[MAX_KEY];   /* txn_generation when created */
     uint dup_iter_count_;                  /* number of slots populated */
+    /* True when the cached iterator may not see this transaction's own
+       writes to the index. The engine overlays a transaction's buffered
+       writes on an iterator only if the transaction had already written to
+       that column family when the iterator was built; an iterator built
+       before the first write never sees rows written after it. */
+    bool dup_iter_blind_[MAX_KEY];
+    /* Transaction (handle + generation) this handler last wrote each index
+       in. Once it has, a new iterator on that index carries the overlay. */
+    tidesdb_txn_t *idx_written_txn_[MAX_KEY];
+    uint64_t idx_written_gen_[MAX_KEY];
 
     /* Reusable buffer for tidesdb_txn_get values -- avoids malloc/free per
        point-lookup.  Retains heap capacity across calls. */
@@ -853,6 +872,7 @@ class ha_tidesdb : public handler
     int ensure_stmt_txn(); /* lazy txn creation on first data access */
     int begin_statement(THD *thd, bool write_lock); /* per-statement setup */
     void end_statement(THD *thd);                    /* per-statement teardown */
+    int mark_stmt_dirty(tidesdb_trx_t *trx);        /* first write: stmt savepoint */
     TidesDB_share *get_share();
     const std::string &serialize_row(const uchar *buf);
     void deserialize_row(uchar *buf, const uchar *data, size_t len);
@@ -860,6 +880,17 @@ class ha_tidesdb : public handler
 
     /* Build memcmp-comparable key bytes into out[]; returns byte count */
     uint make_comparable_key(KEY *key_info, const uchar *record, uint num_parts, uchar *out);
+
+    /* UNIQUE secondary index enforcement (see the .cc for the protocol) */
+    bool is_unique_secondary(uint i) const;
+    bool key_has_null(const KEY *ki, const uchar *record) const;
+    int check_unique_secondary(uint i, const uchar *record, const uchar *self_pk,
+                               uint self_pk_len);
+    int claim_unique_value(uint i, const uchar *record);
+    void note_index_write(uint i);
+    int update_check_unique(const uchar *old_data, const uchar *new_data, const uchar *old_pk,
+                            uint old_pk_len, const uchar *new_pk, uint new_pk_len,
+                            bool pk_changed);
 
     /* Convert key_copy-format search key directly to comparable bytes */
     uint key_copy_to_comparable(KEY *key_info, const uchar *key_buf, uint key_len, uchar *out);
