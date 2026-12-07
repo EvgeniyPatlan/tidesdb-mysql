@@ -3,15 +3,36 @@
 This document tracks defects we've confirmed in the bundled TidesDB engine
 that affect `tidesdb-mysql` users.
 
-## Current: bundled on TidesDB v10.2.1 — no patches carried, one issue open
+## Current: bundled on TidesDB v10.2.2 — no patches carried, three issues open
 
-As of release **v0.6.1** the engine is pinned to **TidesDB v10.2.1**, unpatched.
+As of release **v0.6.2** the engine is pinned to **TidesDB v10.2.2**, unpatched.
 The v0.5.0 patch and the bulk-loader issue below are both resolved by the
 engine's move from a fingerprint reservation table to exact per-key claims in
 v10.1.0. Their write-ups are kept as a record.
 
-One issue is **open**: once the live SSTable count passes
-`tidesdb_max_open_sstables`, reads and compaction stall.
+Three issues are **open**:
+- once the live SSTable count passes `tidesdb_max_open_sstables`, reads and
+  compaction stall;
+- a failed statement of 500 or more rows inside a transaction cannot be fully
+  undone;
+- with `tidesdb_pessimistic_locking=ON`, a transaction that has already
+  written can still fail at `COMMIT` where InnoDB would succeed.
+
+### OPEN: a failed statement of 500+ rows inside a transaction is not fully undone
+
+**Severity:** medium. **Status:** plugin-side, not fixed.
+
+Since v0.6.2 a statement that fails inside `BEGIN ... COMMIT` undoes only its
+own writes, as on InnoDB. A statement that writes 500 or more rows is the
+exception: the plugin commits the engine transaction every 500 operations
+(`maybe_bulk_commit`) to keep bulk loads within the engine's limits, and a
+commit cannot be undone. If such a statement fails, the whole transaction is
+rolled back, as every failed statement was before v0.6.2, and the server is
+told, so `COMMIT` reports the failure instead of success.
+
+**Workaround:** split large writes inside a transaction into statements of
+fewer than 500 rows, or run them outside an explicit transaction.
+
 
 ### OPEN: SSTables beyond the open-file budget stall reads and compaction
 
@@ -74,8 +95,10 @@ wins. What that changes for clients:
   with a conflict rather than overwriting it.
 - **`tidesdb_pessimistic_locking=ON`.** An update that finds its row by
   primary key waits for the row lock, then reads the committed row and
-  succeeds, as on InnoDB. Two cases can still return a conflict error:
-  - a transaction that has already written and then waits for a lock;
+  succeeds, as on InnoDB. Since v0.6.2 that holds whether or not it had to
+  wait for the lock. Two cases can still return a conflict error:
+  - a transaction that has already written, then locks a row another
+    connection changed after its snapshot;
   - writes through a secondary index or a scan.
 
   The row locks cover only primary-key lookups and `INSERT` with a user
@@ -84,9 +107,12 @@ wins. What that changes for clients:
   key, so concurrent writers to the same such table conflict with each other.
   Before the fix those updates to the index statistics were silently lost.
 
-**Still open ([#25](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/25)):**
-two concurrent transactions that insert the same value into a `UNIQUE`
-secondary index under different primary keys both commit. The engine claims
+**Fixed in v0.6.2 ([#25](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/25)):**
+two concurrent transactions that inserted the same value into a `UNIQUE`
+secondary index under different primary keys both committed. Each write of a
+`UNIQUE` value now also claims the bare value, so the second commit fails with
+a retryable conflict. The original write-up: two such transactions both
+commit. The engine claims
 the index entry keys, which differ because each includes the primary key, so
 neither commit conflicts with the other. The table then holds the duplicate,
 an index lookup finds only one of the two rows, and `CHECK TABLE` still
