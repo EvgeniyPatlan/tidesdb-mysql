@@ -2,6 +2,59 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.3] — TidesDB 10.2.2
+
+**Upgrade if you add indexes to tables that already hold rows.** In v0.6.2 and
+earlier, `CREATE INDEX` / `ALTER TABLE ... ADD INDEX` could succeed while
+leaving rows out of the new index, so queries that used it returned too few
+rows. A drop-in upgrade from v0.6.2: the on-disk format and the bundled engine
+are unchanged.
+
+**Existing indexes are not repaired.** A build only lost rows when an engine
+call failed mid-scan, which none of our test loads hit, but to be certain, drop
+and re-create indexes that were added to non-empty tables on v0.6.2 or
+earlier.
+
+### Fixed
+
+- **An index build could succeed with rows missing from the new index.** The
+  build ignored failed engine calls: a failed seek or iterator step, a failed
+  put, a failed batch commit, and a failed re-seek after a batch were all
+  skipped and the scan carried on or ended early. Each now fails the `ALTER`.
+- **An index build could skip a row after each batch.** If the last row of a
+  batch was deleted while the build ran, the next row was stepped over and not
+  indexed. The scan now steps only past the row it actually processed.
+- **`CREATE INDEX` failed with `ER_INTERNAL_ERROR` when the open-file budget
+  was busy** ([#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35)).
+  During a sysbench load at `tidesdb_max_open_sstables=256`, 10 of 16 index
+  builds failed. A build now waits for file slots, up to the session's
+  `lock_wait_timeout` (`KILL` ends the wait), and then fails with the retryable
+  `ER_LOCK_WAIT_TIMEOUT`. The same load now builds all 16 indexes completely. A
+  table with more SSTables than the whole budget cannot be indexed; the build
+  says so at once and names `tidesdb_max_open_sstables`.
+- **`ADD UNIQUE INDEX` rejected a column holding several NULLs** as a
+  duplicate, though NULLs never collide (as on InnoDB and as `INSERT` already
+  allowed). A real duplicate is now error 1062 naming the key as `table.key`,
+  instead of an error with a garbage key number.
+
+### Validation
+
+- MTR with binlog on and off, plus the ASAN job, all pass. Two new tests:
+  `tidesdb_index_build_unique` and the debug-only `tidesdb_index_build_errors`,
+  which injects a busy open-file budget and a read error midway through a
+  build.
+- The #35 reproducer (sysbench, 16 tables of 1M rows, 16 threads, binlog on,
+  budget 256): 16 of 16 indexes built, each with an entry for every row.
+
+### Known issues
+
+- **A failed statement of 500 or more rows inside `BEGIN` cannot be fully
+  undone**, and **with `tidesdb_pessimistic_locking=ON`, a transaction that has
+  already written** can still fail at `COMMIT` where InnoDB would wait. Both
+  unchanged from v0.6.2.
+- **An open-file budget below the SSTable count** makes reads and index builds
+  wait and time out. See KNOWN-ISSUES.md.
+
 ## [0.6.2] — TidesDB 10.2.2
 
 **Upgrade if you rely on `UNIQUE` or `PRIMARY KEY` constraints, or on
