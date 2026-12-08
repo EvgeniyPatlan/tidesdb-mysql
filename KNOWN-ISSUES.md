@@ -5,7 +5,7 @@ that affect `tidesdb-mysql` users.
 
 ## Current: bundled on TidesDB v10.2.2 — no patches carried, two issues open
 
-As of release **v0.6.2** the engine is pinned to **TidesDB v10.2.2**, unpatched.
+As of release **v0.6.3** the engine is pinned to **TidesDB v10.2.2**, unpatched.
 The v0.5.0 patch and the bulk-loader issue below are both resolved by the
 engine's move from a fingerprint reservation table to exact per-key claims in
 v10.1.0. Their write-ups are kept as a record.
@@ -41,8 +41,8 @@ fewer than 500 rows, or run them outside an explicit transaction.
 [#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12) no longer
 reproduces (closed). With the default budget nothing below applies. Index
 builds no longer fail here; they wait
-([#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35), fixed after
-v0.6.2).
+([#35](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/35), fixed in
+v0.6.3).
 
 Every SSTable, value-log and WAL file a reader or a compaction job opens goes
 through one budget of file descriptors, `tidesdb_max_open_sstables`. Up to
