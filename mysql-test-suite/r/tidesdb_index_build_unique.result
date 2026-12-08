@@ -1,0 +1,29 @@
+CREATE TABLE t (id INT PRIMARY KEY, e INT, f INT) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1, NULL, 1), (2, NULL, 1), (3, 5, 2), (4, NULL, NULL), (5, 6, NULL);
+# ---- several NULLs, single and composite keys ----
+ALTER TABLE t ADD UNIQUE INDEX ue (e), ALGORITHM = INPLACE;
+ALTER TABLE t ADD UNIQUE INDEX uef (e, f), ALGORITHM = INPLACE;
+SELECT id FROM t FORCE INDEX (ue) WHERE e IS NULL ORDER BY id;
+id
+1
+2
+4
+SELECT COUNT(*) FROM t FORCE INDEX (uef) WHERE e IS NULL OR e IS NOT NULL;
+COUNT(*)
+5
+# the new index enforces uniqueness for later writes
+INSERT INTO t VALUES (6, 5, 9);
+ERROR 23000: Duplicate entry '5' for key 't.ue'
+INSERT INTO t VALUES (7, NULL, 9);
+# ---- a real duplicate fails and names the index ----
+ALTER TABLE t ADD UNIQUE INDEX uf (f), ALGORITHM = INPLACE;
+ERROR 23000: Duplicate entry '?' for key 't.uf'
+SELECT COUNT(*) FROM information_schema.statistics
+WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'uf';
+COUNT(*)
+0
+CHECK TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+DROP TABLE t;
+# Done.

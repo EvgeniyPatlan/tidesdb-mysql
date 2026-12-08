@@ -41,10 +41,13 @@
 #include <mysql/plugin.h>
 
 #include <algorithm>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "sql/derror.h" /* ER_THD */
 #include "sql/key.h"
 #include "sql/sql_class.h"
 #include "sql/table.h"
@@ -285,6 +288,93 @@ bool ha_tidesdb::prepare_inplace_alter_table(
 }
 
 /*
+  Engine calls made by an index build.
+
+  TDB_ERR_LOCKED from a read means the open-file budget or a moving source
+  set kept the call from running; nothing was read and the call may be
+  repeated (an iterator that reports it has not moved). A query gives up on
+  it after a few tens of milliseconds (tidesdb_retry.h). An index build is DDL
+  that has already waited for its metadata lock, so it waits as such DDL
+  does: up to the session's lock_wait_timeout in total over the whole build,
+  and KILL ends the wait. Concurrent builds each hold a scan over all their
+  table's SSTables, so a build may have to wait for others to finish. A table
+  with more SSTables than the whole budget can never open its scan; that is
+  reported up front instead of waited for.
+
+  Every other failure ends the build. Skipping a row, a put or a batch would
+  let the ALTER succeed with an index that is missing rows.
+*/
+static constexpr int TDB_INDEX_BUILD_WAIT_MAX_US = 100000;
+
+#ifndef NDEBUG
+/* Fault injection for the index-build tests; `calls` counts per build. */
+static int tdb_index_build_fault(uint *calls)
+{
+    (*calls)++;
+    DBUG_EXECUTE_IF("tidesdb_index_build_locked", return TDB_ERR_LOCKED;);
+    DBUG_EXECUTE_IF("tidesdb_index_build_locked_brief",
+                    if (*calls <= 3) return TDB_ERR_LOCKED;);
+    DBUG_EXECUTE_IF("tidesdb_index_build_io_midway", if (*calls == 150) return TDB_ERR_IO;);
+    return TDB_SUCCESS;
+}
+#define TDB_INDEX_BUILD_FAULT(calls)                    \
+    do                                                  \
+    {                                                   \
+        int frc_ = tdb_index_build_fault(calls);        \
+        if (frc_ != TDB_SUCCESS) return frc_;           \
+    } while (0)
+#else
+#define TDB_INDEX_BUILD_FAULT(calls) \
+    do                               \
+    {                                \
+    } while (0)
+#endif
+
+/* What one index build may still spend waiting, shared by all its calls. */
+struct tdb_index_build_wait
+{
+    THD *thd;
+    std::chrono::steady_clock::duration left;
+    explicit tdb_index_build_wait(THD *t)
+        : thd(t),
+          left(std::chrono::seconds(t->variables.lock_wait_timeout))
+    {
+    }
+};
+
+template <typename Fn>
+static int tdb_index_build_call(tdb_index_build_wait &wait, Fn &&fn)
+{
+    int rc = fn();
+    int sleep_us = 1000;
+    while (rc == TDB_ERR_LOCKED && !thd_killed(wait.thd) &&
+           wait.left > std::chrono::steady_clock::duration::zero())
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+        sleep_us = std::min(sleep_us * 2, TDB_INDEX_BUILD_WAIT_MAX_US);
+        rc = fn();
+        wait.left -= std::chrono::steady_clock::now() - t0;
+    }
+    return rc;
+}
+
+/* Report a failed engine call of an index build to the client. */
+static void tdb_index_build_error(THD *thd, const char *what, int rc)
+{
+    if (thd_killed(thd))
+    {
+        my_error(ER_QUERY_INTERRUPTED, MYF(0));
+        return;
+    }
+    sql_print_error("[TIDESDB] inplace ADD INDEX: %s failed (err=%d)", what, rc);
+    if (rc == TDB_ERR_LOCKED)
+        my_error(ER_LOCK_WAIT_TIMEOUT, MYF(0));
+    else
+        my_error(ER_INTERNAL_ERROR, MYF(0), "[TIDESDB] index build failed, see the error log");
+}
+
+/*
   Inplace phase -- we populate newly added indexes by scanning the table.
   Called with no MDL lock blocking (HA_ALTER_INPLACE_NO_LOCK).
 */
@@ -334,17 +424,75 @@ bool ha_tidesdb::inplace_alter_table(
         DBUG_RETURN(true);
     }
 
+    THD *thd = ha_thd();
+    tdb_index_build_wait wait(thd);
+    uint fault_calls [[maybe_unused]] = 0;
     tidesdb_iter_t *iter = NULL;
-    rc = tdb_iter_new_r(txn, share->cf, &iter);
-    if (rc != TDB_SUCCESS || !iter)
-    {
-        tidesdb_txn_free(txn);
-        sql_print_error("[TIDESDB] inplace ADD INDEX: iter_new failed (err=%d)", rc);
-        my_error(ER_INTERNAL_ERROR, MYF(0), "[TIDESDB] failed to create iterator for index build");
+
+    /* Frees what the build holds, for every early return below. */
+    auto release_build = [&]() {
+        if (iter) tidesdb_iter_free(iter);
+        iter = NULL;
+        if (txn)
+        {
+            tidesdb_txn_rollback(txn);
+            tidesdb_txn_free(txn);
+            txn = NULL;
+        }
         tmp_restore_column_map(altered_table->read_set, old_map);
-        DBUG_RETURN(true);
+    };
+    /* Ends the build on a failed engine call `what` that returned `err`. */
+    auto abort_build = [&](const char *what, int err) {
+        release_build();
+        tdb_index_build_error(thd, what, err);
+        return true;
+    };
+    auto open_scan = [&]() {
+        return tdb_index_build_call(wait, [&] {
+            TDB_INDEX_BUILD_FAULT(&fault_calls);
+            return tidesdb_iter_new(txn, share->cf, &iter);
+        });
+    };
+    /* SUCCESS on a row, NOT_FOUND past the last one, anything else fails. */
+    auto advance = [&]() {
+        return tdb_index_build_call(wait, [&] {
+            TDB_INDEX_BUILD_FAULT(&fault_calls);
+            return tidesdb_iter_next(iter);
+        });
+    };
+
+    /* A scan holds every SSTable of the table open. If there are more than
+       the whole budget, no amount of waiting lets it open. */
+    {
+        tidesdb_cf_stats_t st;
+        if (tidesdb_get_cf_stats(share->cf, &st) == TDB_SUCCESS)
+        {
+            long ssts = 0;
+            for (int l = 0; l < st.num_levels && l < TDB_MAX_LEVELS; l++)
+                ssts += st.level_num_sstables[l];
+            const ulong budget = tdb_configured_max_open_sstables();
+            if (budget > 0 && (ulong)ssts >= budget)
+            {
+                release_build();
+                my_printf_error(ER_INTERNAL_ERROR,
+                                "[TIDESDB] cannot build the index: the table has %ld SSTables, "
+                                "more than tidesdb_max_open_sstables (%lu) allows open at once. "
+                                "Raise tidesdb_max_open_sstables, or let compaction reduce the "
+                                "count, and retry",
+                                MYF(0), ssts, budget);
+                DBUG_RETURN(true);
+            }
+        }
     }
-    tdb_iter_seek_to_first_r(iter);
+
+    rc = open_scan();
+    if (rc != TDB_SUCCESS || !iter) DBUG_RETURN(abort_build("iter_new", rc));
+    rc = tdb_index_build_call(wait, [&] {
+        TDB_INDEX_BUILD_FAULT(&fault_calls);
+        return tidesdb_iter_seek_to_first(iter);
+    });
+    if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND)
+        DBUG_RETURN(abort_build("iter_seek_to_first", rc));
 
     ha_rows rows_processed = 0;
 
@@ -398,17 +546,16 @@ bool ha_tidesdb::inplace_alter_table(
         TdbFreeGuard val_data_guard(&val_data);
         size_t val_size = 0;
 
-        if (tidesdb_iter_key(iter, &key_data, &key_size) != TDB_SUCCESS ||
-            tidesdb_iter_value(iter, &val_data, &val_size) != TDB_SUCCESS)
-        {
-            tdb_iter_next_r(iter);
-            continue;
-        }
+        rc = tidesdb_iter_key(iter, &key_data, &key_size);
+        if (rc == TDB_SUCCESS) rc = tidesdb_iter_value(iter, &val_data, &val_size);
+        if (rc != TDB_SUCCESS) DBUG_RETURN(abort_build("iter_key", rc));
 
         /* We skip non-data keys (meta namespace) */
         if (key_size < KEY_NAMESPACE_LEN || key_data[0] != KEY_NS_DATA)
         {
-            tdb_iter_next_r(iter);
+            rc = advance();
+            if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND)
+                DBUG_RETURN(abort_build("iter_next", rc));
             continue;
         }
 
@@ -474,10 +621,7 @@ bool ha_tidesdb::inplace_alter_table(
                     fts_build_value(tf, word_count, fv);
                     int frc = tidesdb_txn_put(txn, ctx->add_cfs[a], fk, fk_len, fv, FTS_VALUE_LEN,
                                               TIDESDB_TTL_NONE);
-                    if (frc != TDB_SUCCESS)
-                        sql_print_error(
-                            "[TIDESDB] inplace ADD FULLTEXT: put failed for key %u (err=%d)",
-                            key_num, frc);
+                    if (frc != TDB_SUCCESS) DBUG_RETURN(abort_build("FULLTEXT put", frc));
                 }
 
                 /* F-1: accumulate; the single fts_update_meta is issued
@@ -494,6 +638,7 @@ bool ha_tidesdb::inplace_alter_table(
 
             uchar ik[SEC_IDX_KEY_BUF_LEN];
             uint pos = 0;
+            bool part_is_null = false;
             for (uint p = 0; p < ki->user_defined_key_parts; p++)
             {
                 KEY_PART_INFO *kp = &ki->key_part[p];
@@ -504,6 +649,7 @@ bool ha_tidesdb::inplace_alter_table(
                 {
                     if (field->is_null())
                     {
+                        part_is_null = true;
                         ik[pos++] = SORT_KEY_NULL;
                         bzero(ik + pos, kp->length);
                         pos += kp->length;
@@ -517,18 +663,21 @@ bool ha_tidesdb::inplace_alter_table(
                 pos += kp->length;
             }
 
-            /* We check UNIQUE constraint before inserting */
-            if (idx_is_unique[a])
+            /* We check UNIQUE constraint before inserting. A key with a
+               NULL part never collides, as in write_row and InnoDB. */
+            if (idx_is_unique[a] && !part_is_null)
             {
                 std::string prefix((const char *)ik, pos);
                 if (!idx_seen[a].insert(prefix).second)
                 {
                     /* We found a duplicate -- abort the ALTER */
-                    tidesdb_iter_free(iter);
-                    tidesdb_txn_rollback(txn);
-                    tidesdb_txn_free(txn);
-                    tmp_restore_column_map(altered_table->read_set, old_map);
-                    my_error(ER_DUP_ENTRY, MYF(0), "?", altered_table->key_info[key_num].name);
+                    release_build();
+                    /* Error 1062 with the key named as table.key, as the
+                       server reports duplicates elsewhere. */
+                    std::string key_name = std::string(table->s->table_name.str) + "." +
+                                           altered_table->key_info[key_num].name;
+                    my_printf_error(ER_DUP_ENTRY, ER_THD(thd, ER_DUP_ENTRY_WITH_KEY_NAME),
+                                    MYF(0), "?", key_name.c_str());
                     DBUG_RETURN(true);
                 }
             }
@@ -539,40 +688,24 @@ bool ha_tidesdb::inplace_alter_table(
 
             rc = tidesdb_txn_put(txn, ctx->add_cfs[a], ik, pos, &tdb_empty_val,
                                  sizeof(tdb_empty_val), TIDESDB_TTL_NONE);
-            if (rc != TDB_SUCCESS)
-            {
-                sql_print_error("[TIDESDB] inplace ADD INDEX: put failed for key %u (err=%d)",
-                                key_num, rc);
-                /* Continue, best effort from here! */
-            }
+            if (rc != TDB_SUCCESS) DBUG_RETURN(abort_build("put", rc));
         }
 
         rows_processed++;
 
         /* We check for KILL signal periodically so the user can cancel
            long-running index builds via KILL <thread_id>. */
-        if ((rows_processed % TIDESDB_INDEX_BUILD_BATCH) == 0 && thd_killed(ha_thd()))
-        {
-            tidesdb_iter_free(iter);
-            tidesdb_txn_rollback(txn);
-            tidesdb_txn_free(txn);
-            tmp_restore_column_map(altered_table->read_set, old_map);
-            my_error(ER_QUERY_INTERRUPTED, MYF(0));
-            DBUG_RETURN(true);
-        }
+        if ((rows_processed % TIDESDB_INDEX_BUILD_BATCH) == 0 && thd_killed(thd))
+            DBUG_RETURN(abort_build("index build", TDB_SUCCESS));
 
         if (rows_processed % TIDESDB_INDEX_BUILD_BATCH == 0)
         {
-            {
-                int crc = tidesdb_txn_commit(txn);
-                if (crc != TDB_SUCCESS)
-                {
-                    sql_print_warning("[TIDESDB] inplace ADD INDEX: batch commit failed rc=%d",
-                                      crc);
-                    tidesdb_txn_rollback(txn);
-                }
-            }
+            /* A batch that does not commit ends the build: carrying on would
+               leave its rows out of the index. */
+            rc = tidesdb_txn_commit(txn);
+            if (rc != TDB_SUCCESS) DBUG_RETURN(abort_build("batch commit", rc));
             tidesdb_iter_free(iter);
+            iter = NULL;
 
             /* We reset the txn with READ_COMMITTED -- index builds
                don't need snapshot consistency across batches. */
@@ -590,51 +723,43 @@ bool ha_tidesdb::inplace_alter_table(
                                                       &txn);
                 if (rc != TDB_SUCCESS || !txn)
                 {
-                    sql_print_error("[TIDESDB] inplace ADD INDEX: batch txn_begin failed");
-                    my_error(ER_INTERNAL_ERROR, MYF(0),
-                             "[TIDESDB] batch txn failed during index build");
-                    tmp_restore_column_map(altered_table->read_set, old_map);
-                    DBUG_RETURN(true);
+                    txn = NULL;
+                    DBUG_RETURN(abort_build("batch txn_begin", rc));
                 }
             }
-            iter = NULL;
-            rc = tdb_iter_new_r(txn, share->cf, &iter);
-            if (rc != TDB_SUCCESS || !iter)
-            {
-                tidesdb_txn_free(txn);
-                my_error(ER_INTERNAL_ERROR, MYF(0),
-                         "[TIDESDB] batch iter failed during index build");
-                tmp_restore_column_map(altered_table->read_set, old_map);
-                DBUG_RETURN(true);
-            }
-            /* We seek directly to the last processed key and advance past it */
-            int src = tdb_iter_seek_r(iter, last_data_key, last_data_key_len);
-            if (src != TDB_SUCCESS)
-            {
-                sql_print_warning("[TIDESDB] inplace ADD INDEX: iter_seek failed rc=%d", src);
-                break; /* end scan gracefully */
-            }
-            if (tidesdb_iter_valid(iter)) tdb_iter_next_r(iter);
-            continue; /* Don't call iter_next again */
+            rc = open_scan();
+            if (rc != TDB_SUCCESS || !iter) DBUG_RETURN(abort_build("iter_new", rc));
+
+            /* We seek back to the last processed key. Step past it only if
+               it is still there: if it was deleted meanwhile, the seek
+               already landed on the next row, which is not indexed yet. */
+            rc = tdb_index_build_call(wait, [&] {
+                TDB_INDEX_BUILD_FAULT(&fault_calls);
+                return tidesdb_iter_seek(iter, last_data_key, last_data_key_len);
+            });
+            if (rc == TDB_ERR_NOT_FOUND) continue; /* nothing after it: done */
+            if (rc != TDB_SUCCESS) DBUG_RETURN(abort_build("iter_seek", rc));
+            uint8_t *at_key = NULL;
+            TdbFreeGuard at_key_guard(&at_key);
+            size_t at_len = 0;
+            rc = tidesdb_iter_key(iter, &at_key, &at_len);
+            if (rc != TDB_SUCCESS) DBUG_RETURN(abort_build("iter_key", rc));
+            if (at_len != last_data_key_len || memcmp(at_key, last_data_key, at_len) != 0)
+                continue; /* landed on an unprocessed row */
         }
 
-        tdb_iter_next_r(iter);
+        rc = advance();
+        if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND) DBUG_RETURN(abort_build("iter_next", rc));
     }
 
     tidesdb_iter_free(iter);
+    iter = NULL;
 
     /* We commit remaining entries */
     rc = tidesdb_txn_commit(txn);
-    if (rc != TDB_SUCCESS) tidesdb_txn_rollback(txn);
+    if (rc != TDB_SUCCESS) DBUG_RETURN(abort_build("final commit", rc));
     tidesdb_txn_free(txn);
-
-    if (rc != TDB_SUCCESS)
-    {
-        sql_print_error("[TIDESDB] inplace ADD INDEX: final commit failed (err=%d)", rc);
-        my_error(ER_INTERNAL_ERROR, MYF(0), "[TIDESDB] final commit failed during index build");
-        tmp_restore_column_map(altered_table->read_set, old_map);
-        DBUG_RETURN(true);
-    }
+    txn = NULL;
 
     /* F-1: the index postings are now durably committed. Flush the FTS
        meta counters exactly once, in their own txn. Reaching here means

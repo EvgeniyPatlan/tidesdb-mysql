@@ -365,6 +365,8 @@ static constexpr int64_t BM25_MIN_TOTAL_DOCS = 1;
 /* Inplace index builds rows between mid-txn commits and between
    thd_killed polls. */
 static constexpr ha_rows TIDESDB_INDEX_BUILD_BATCH = 100;
+/* tidesdb_max_open_sstables as configured; the engine's open-file budget. */
+ulong tdb_configured_max_open_sstables();
 
 /* Bulk DML ops between mid-txn commits during start_bulk_insert /
    start_bulk_update / start_bulk_delete.  Counts both the primary put

@@ -1,0 +1,42 @@
+call mtr.add_suppression("\\[TIDESDB\\] inplace ADD INDEX: .* failed");
+CREATE TABLE t (id INT PRIMARY KEY, k INT, u INT) ENGINE=TIDESDB;
+SET SESSION cte_max_recursion_depth = 2000;
+INSERT INTO t WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000)
+SELECT n, n % 37, n FROM s;
+# ---- the budget is busy for a moment: the build waits and completes ----
+SET SESSION debug = '+d,tidesdb_index_build_locked_brief';
+ALTER TABLE t ADD INDEX k (k), ALGORITHM = INPLACE;
+SET SESSION debug = '-d,tidesdb_index_build_locked_brief';
+SELECT COUNT(*) FROM t FORCE INDEX (k) WHERE k >= 0;
+COUNT(*)
+1000
+# ---- the budget stays busy: a retryable error, and no index ----
+SET SESSION lock_wait_timeout = 1;
+SET SESSION debug = '+d,tidesdb_index_build_locked';
+ALTER TABLE t ADD INDEX u (u), ALGORITHM = INPLACE;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET SESSION debug = '-d,tidesdb_index_build_locked';
+SET SESSION lock_wait_timeout = DEFAULT;
+SELECT COUNT(*) FROM information_schema.statistics
+WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'u';
+COUNT(*)
+0
+# ---- a read fails midway: the ALTER fails instead of a partial index ----
+SET SESSION debug = '+d,tidesdb_index_build_io_midway';
+ALTER TABLE t ADD INDEX u (u), ALGORITHM = INPLACE;
+ERROR HY000: Internal error: [TIDESDB] index build failed, see the error log
+SET SESSION debug = '-d,tidesdb_index_build_io_midway';
+SELECT COUNT(*) FROM information_schema.statistics
+WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'u';
+COUNT(*)
+0
+# ---- without faults the same ALTER indexes every row ----
+ALTER TABLE t ADD UNIQUE INDEX u (u), ALGORITHM = INPLACE;
+SELECT COUNT(*) FROM t FORCE INDEX (u) WHERE u >= 0;
+COUNT(*)
+1000
+CHECK TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+DROP TABLE t;
+# Done.
