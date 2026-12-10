@@ -2583,9 +2583,8 @@ static int tidesdb_rollback(handlerton *, THD *thd, bool all)
         }
         /* The engine transaction is gone, the savepoint is missing or it
            could not be applied: the whole transaction goes, and the server is
-           told so. A bulk mid-statement commit (maybe_bulk_commit) inside
-           BEGIN has already made earlier writes durable; this cannot undo
-           those. */
+           told so. (Bulk statements no longer commit part way inside a
+           multi-statement transaction; see tdb_bulk_commit_allowed.) */
         thd_mark_transaction_to_rollback(thd, true);
     }
 
@@ -8351,9 +8350,35 @@ int ha_tidesdb::truncate(dd::Table *table_def [[maybe_unused]])
   Any cached iterators and dup-check iterators are invalidated, they hold
   references to MERGE_SOURCE_TXN_OPS that txn_reset clears.
 */
+/* Whether a bulk statement may commit the engine transaction part way.
+
+   Only when nothing can ask to undo what came before: an autocommit
+   statement, or DDL that copies rows (ALTER TABLE ... COPY, CREATE TABLE ...
+   SELECT, OPTIMIZE), which commits implicitly before and after. Inside BEGIN
+   or with autocommit=0, a mid-statement commit made every earlier write of the
+   transaction durable and visible to other connections, and ROLLBACK, ROLLBACK
+   TO SAVEPOINT or a failed statement could no longer undo them. There the
+   whole transaction stays in one engine transaction, as on InnoDB; TidesDB 10
+   has no cap on a transaction's size, only the memory its write set takes. */
+static bool tdb_bulk_commit_allowed(THD *thd)
+{
+    switch (thd_sql_command(thd))
+    {
+        case SQLCOM_ALTER_TABLE:
+        case SQLCOM_CREATE_INDEX:
+        case SQLCOM_DROP_INDEX:
+        case SQLCOM_OPTIMIZE:
+        case SQLCOM_CREATE_TABLE:
+            return true;
+        default:
+            return !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+    }
+}
+
 int ha_tidesdb::maybe_bulk_commit(tidesdb_trx_t *trx)
 {
     if (!trx || !trx->txn) return 0;
+    if (!tdb_bulk_commit_allowed(cached_thd_ ? cached_thd_ : ha_thd())) return 0;
 
     /* A failed mid-bulk commit MUST NOT be swallowed: tidesdb_txn_reset()
        below discards this batch's buffered ops, so returning success here
