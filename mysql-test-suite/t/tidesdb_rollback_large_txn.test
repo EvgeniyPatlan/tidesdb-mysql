@@ -1,0 +1,124 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# A multi-statement transaction must stay one transaction however many rows
+# its statements write. Bulk INSERT and DELETE used to commit the engine
+# transaction every TIDESDB_BULK_INSERT_BATCH_OPS (500) operations, even
+# inside BEGIN, so:
+#   - ROLLBACK left the rows of a large INSERT, and the deletions of a large
+#     DELETE, in place, together with every earlier statement of the
+#     transaction;
+#   - other connections saw those rows before COMMIT;
+#   - a large statement that failed could not be undone on its own.
+# Every statement below writes well over 500 operations.
+#
+SET SESSION cte_max_recursion_depth = 100000;
+let $rows = 2000;
+
+CREATE TABLE src (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+eval INSERT INTO src SELECT n, n % 97, n FROM
+  (WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < $rows) SELECT n FROM s) q;
+CREATE TABLE t (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=TIDESDB;
+
+--echo # INSERT ... SELECT, then ROLLBACK: nothing stays, earlier statement included
+BEGIN;
+INSERT INTO u VALUES (1);
+INSERT INTO t SELECT * FROM src;
+SELECT COUNT(*) FROM t;
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+SELECT COUNT(*) FROM u;
+
+--echo # multi-row INSERT ... VALUES via a CTE, autocommit=0, then ROLLBACK
+SET autocommit = 0;
+eval INSERT INTO t SELECT n, n % 97, n FROM
+  (WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < $rows) SELECT n FROM s) q;
+ROLLBACK;
+SET autocommit = 1;
+SELECT COUNT(*) FROM t;
+
+--echo # LOAD DATA, then ROLLBACK
+--disable_query_log
+eval SELECT * FROM src INTO OUTFILE '$MYSQLTEST_VARDIR/tmp/rb_large_txn.txt';
+BEGIN;
+eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/rb_large_txn.txt' INTO TABLE t;
+--enable_query_log
+SELECT COUNT(*) FROM t;
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+--remove_file $MYSQLTEST_VARDIR/tmp/rb_large_txn.txt
+
+--echo # other connections do not see a large INSERT before COMMIT
+connect (con2, localhost, root,,);
+connection default;
+BEGIN;
+INSERT INTO t SELECT * FROM src;
+connection con2;
+SELECT COUNT(*) FROM t;
+connection default;
+COMMIT;
+connection con2;
+SELECT COUNT(*) FROM t;
+connection default;
+disconnect con2;
+
+--echo # DELETE, then ROLLBACK: every row is back, and the indexes agree
+BEGIN;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+ROLLBACK;
+SELECT COUNT(*), SUM(id) FROM t;
+SELECT COUNT(*) FROM t FORCE INDEX (k) WHERE k >= 0;
+SELECT COUNT(*) FROM t FORCE INDEX (v) WHERE v >= 0;
+
+--echo # DELETE with a range, then ROLLBACK
+BEGIN;
+DELETE FROM t WHERE v BETWEEN 1 AND 1500;
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+
+--echo # UPDATE, then ROLLBACK
+BEGIN;
+UPDATE t SET v = v + 100000;
+ROLLBACK;
+SELECT COUNT(*) FROM t WHERE v > 100000;
+
+--echo # ROLLBACK TO SAVEPOINT undoes a large statement and keeps what came before
+DELETE FROM u;
+BEGIN;
+INSERT INTO u VALUES (2);
+SAVEPOINT sp;
+DELETE FROM t;
+ROLLBACK TO SAVEPOINT sp;
+COMMIT;
+SELECT COUNT(*) FROM t;
+SELECT * FROM u;
+
+--echo # a large statement that fails undoes only itself; the transaction commits
+CREATE TABLE d (id INT PRIMARY KEY, k INT, v INT, KEY (k)) ENGINE=TIDESDB;
+INSERT INTO d VALUES (1999, 0, 0);
+BEGIN;
+INSERT INTO u VALUES (3);
+--error ER_DUP_ENTRY
+INSERT INTO d SELECT * FROM src;
+INSERT INTO u VALUES (4);
+COMMIT;
+SELECT COUNT(*) FROM d;
+SELECT * FROM u ORDER BY id;
+
+--echo # autocommit statements still write any number of rows
+CREATE TABLE a (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+INSERT INTO a SELECT * FROM src;
+SELECT COUNT(*), SUM(id) FROM a;
+DELETE FROM a;
+SELECT COUNT(*) FROM a;
+
+--echo # a large transaction commits in full
+BEGIN;
+INSERT INTO a SELECT * FROM src;
+DELETE FROM t WHERE id <= 1000;
+COMMIT;
+SELECT COUNT(*) FROM a;
+SELECT COUNT(*), MIN(id) FROM t;
+
+DROP TABLE src, t, u, d, a;

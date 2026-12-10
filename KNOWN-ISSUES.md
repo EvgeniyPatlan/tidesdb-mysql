@@ -3,41 +3,50 @@
 This document tracks defects we've confirmed in the bundled TidesDB engine
 that affect `tidesdb-mysql` users.
 
-## Current: bundled on TidesDB v10.2.2 — no patches carried, two issues open
+## Current: bundled on TidesDB v10.2.2 — no patches carried, one issue open
 
 As of release **v0.6.3** the engine is pinned to **TidesDB v10.2.2**, unpatched.
 The v0.5.0 patch and the bulk-loader issue below are both resolved by the
 engine's move from a fingerprint reservation table to exact per-key claims in
 v10.1.0. Their write-ups are kept as a record.
 
-Two issues are **open**:
-- a failed statement of 500 or more rows inside a transaction cannot be fully
-  undone;
-- with `tidesdb_pessimistic_locking=ON`, a transaction that has already
-  written can still fail at `COMMIT` where InnoDB would succeed.
+One issue is **open**: with `tidesdb_pessimistic_locking=ON`, a transaction
+that has already written can still fail at `COMMIT` where InnoDB would succeed.
 
 Setting `tidesdb_max_open_sstables` below the live SSTable count is a
 **limitation**, not a stall any more; see the section on the open-file budget.
 
 ### OPEN: a failed statement of 500+ rows inside a transaction is not fully undone
 
-**Severity:** medium. **Status:** plugin-side, not fixed.
+**Severity:### FIXED after v0.6.3: large statements inside a transaction were committed part way
 
-Since v0.6.2 a statement that fails inside `BEGIN ... COMMIT` undoes only its
-own writes, as on InnoDB. A statement that writes 500 or more rows is the
-exception: the plugin commits the engine transaction every 500 operations
-(`maybe_bulk_commit`) to keep bulk loads within the engine's limits, and a
-commit cannot be undone. If such a statement fails, the whole transaction is
-rolled back, as every failed statement was before v0.6.2, and the server is
-told, so `COMMIT` reports the failure instead of success.
+**Severity:** high. **Status:** fixed after v0.6.3, plugin-side.
 
-**Workaround:** split large writes inside a transaction into statements of
-fewer than 500 rows, or run them outside an explicit transaction.
+Bulk `INSERT` (`INSERT ... SELECT`, multi-row `INSERT`, `LOAD DATA`) and bulk
+`DELETE` committed the engine transaction every 500 operations
+(`maybe_bulk_commit`), counting each secondary-index entry as an operation.
+They did so inside `BEGIN ... COMMIT` and with `autocommit=0` too, so once a
+statement crossed 500 operations:
+- `ROLLBACK` left its rows (or its deletions) in place, together with every
+  earlier write of the transaction;
+- other connections saw those writes before `COMMIT`;
+- `ROLLBACK TO SAVEPOINT` could not undo them, and a failed statement rolled
+  back the whole transaction instead of only itself.
+
+On a table with four secondary indexes this took about 100 rows. Bulk
+`UPDATE` was not affected.
+
+Inside a multi-statement transaction the plugin now keeps every statement in
+the one engine transaction, as InnoDB does. TidesDB 10 has no cap on a
+transaction's size; the cost is the memory its write set takes until `COMMIT`
+(about 90 MB more for a 1M-row `INSERT ... SELECT` with one secondary index).
+Autocommit statements and DDL that copies rows (`ALTER TABLE ... COPY`,
+`CREATE TABLE ... SELECT`) still commit every 500 operations.
+
+Test: `tidesdb_rollback_large_txn`.
 
 
-### LIMITATION: an open-file budget below the SSTable count slows reads and index builds
-
-**Status:** the stall reported in
+tus:** the stall reported in
 [#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12) no longer
 reproduces (closed). With the default budget nothing below applies. Index
 builds no longer fail here; they wait

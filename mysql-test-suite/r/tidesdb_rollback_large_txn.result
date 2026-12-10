@@ -1,0 +1,130 @@
+SET SESSION cte_max_recursion_depth = 100000;
+CREATE TABLE src (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+INSERT INTO src SELECT n, n % 97, n FROM
+(WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 2000) SELECT n FROM s) q;
+CREATE TABLE t (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=TIDESDB;
+# INSERT ... SELECT, then ROLLBACK: nothing stays, earlier statement included
+BEGIN;
+INSERT INTO u VALUES (1);
+INSERT INTO t SELECT * FROM src;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2000
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+SELECT COUNT(*) FROM u;
+COUNT(*)
+0
+# multi-row INSERT ... VALUES via a CTE, autocommit=0, then ROLLBACK
+SET autocommit = 0;
+INSERT INTO t SELECT n, n % 97, n FROM
+(WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 2000) SELECT n FROM s) q;
+ROLLBACK;
+SET autocommit = 1;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+# LOAD DATA, then ROLLBACK
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2000
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+# other connections do not see a large INSERT before COMMIT
+BEGIN;
+INSERT INTO t SELECT * FROM src;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+COMMIT;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2000
+# DELETE, then ROLLBACK: every row is back, and the indexes agree
+BEGIN;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+ROLLBACK;
+SELECT COUNT(*), SUM(id) FROM t;
+COUNT(*)	SUM(id)
+2000	2001000
+SELECT COUNT(*) FROM t FORCE INDEX (k) WHERE k >= 0;
+COUNT(*)
+2000
+SELECT COUNT(*) FROM t FORCE INDEX (v) WHERE v >= 0;
+COUNT(*)
+2000
+# DELETE with a range, then ROLLBACK
+BEGIN;
+DELETE FROM t WHERE v BETWEEN 1 AND 1500;
+ROLLBACK;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2000
+# UPDATE, then ROLLBACK
+BEGIN;
+UPDATE t SET v = v + 100000;
+ROLLBACK;
+SELECT COUNT(*) FROM t WHERE v > 100000;
+COUNT(*)
+0
+# ROLLBACK TO SAVEPOINT undoes a large statement and keeps what came before
+DELETE FROM u;
+BEGIN;
+INSERT INTO u VALUES (2);
+SAVEPOINT sp;
+DELETE FROM t;
+ROLLBACK TO SAVEPOINT sp;
+COMMIT;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2000
+SELECT * FROM u;
+id
+2
+# a large statement that fails undoes only itself; the transaction commits
+CREATE TABLE d (id INT PRIMARY KEY, k INT, v INT, KEY (k)) ENGINE=TIDESDB;
+INSERT INTO d VALUES (1999, 0, 0);
+BEGIN;
+INSERT INTO u VALUES (3);
+INSERT INTO d SELECT * FROM src;
+ERROR 23000: Duplicate entry '1999' for key 'd.PRIMARY'
+INSERT INTO u VALUES (4);
+COMMIT;
+SELECT COUNT(*) FROM d;
+COUNT(*)
+1
+SELECT * FROM u ORDER BY id;
+id
+2
+3
+4
+# autocommit statements still write any number of rows
+CREATE TABLE a (id INT PRIMARY KEY, k INT, v INT, KEY (k), KEY (v)) ENGINE=TIDESDB;
+INSERT INTO a SELECT * FROM src;
+SELECT COUNT(*), SUM(id) FROM a;
+COUNT(*)	SUM(id)
+2000	2001000
+DELETE FROM a;
+SELECT COUNT(*) FROM a;
+COUNT(*)
+0
+# a large transaction commits in full
+BEGIN;
+INSERT INTO a SELECT * FROM src;
+DELETE FROM t WHERE id <= 1000;
+COMMIT;
+SELECT COUNT(*) FROM a;
+COUNT(*)
+2000
+SELECT COUNT(*), MIN(id) FROM t;
+COUNT(*)	MIN(id)
+1000	1001
+DROP TABLE src, t, u, d, a;
