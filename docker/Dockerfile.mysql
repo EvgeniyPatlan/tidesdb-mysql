@@ -116,7 +116,13 @@ RUN git clone --depth=1 --branch ${TIDESDB_TAG} \
 
 # Apply local patches against the engine source.
 #
-# Carried: none as of v10.2.2.
+# Carried against v10.2.2:
+#   * 0003-txn-get-latest-write-base.patch -- adds tidesdb_txn_get_latest
+#     and the per-key write base (tidesdb_txn_set_write_base), so that with
+#     tidesdb_pessimistic_locking=ON a transaction that has already written
+#     can update a row another transaction changed after its snapshot
+#     instead of failing at COMMIT. Drop it once upstream has an equivalent.
+#     See KNOWN-ISSUES.md.
 #
 # Kept but not applied (the loop matches *.patch, not *.disabled):
 #   * 0001-reservation-retirement-floor.patch.disabled -- carried against

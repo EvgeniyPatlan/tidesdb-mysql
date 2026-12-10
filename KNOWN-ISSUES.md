@@ -3,18 +3,56 @@
 This document tracks defects we've confirmed in the bundled TidesDB engine
 that affect `tidesdb-mysql` users.
 
-## Current: bundled on TidesDB v10.2.2 — no patches carried, one issue open
+## Current: bundled on TidesDB v10.2.2 — one patch carried, no issues open
 
-As of release **v0.6.4** the engine is pinned to **TidesDB v10.2.2**, unpatched.
-The v0.5.0 patch and the bulk-loader issue below are both resolved by the
-engine's move from a fingerprint reservation table to exact per-key claims in
-v10.1.0. Their write-ups are kept as a record.
+The engine is pinned to **TidesDB v10.2.2**. As of release **v0.6.4** it was
+unpatched; since then we carry one patch,
+`0003-txn-get-latest-write-base.patch`, for the fix below. The v0.5.0 patch
+and the bulk-loader issue below are both resolved by the engine's move from a
+fingerprint reservation table to exact per-key claims in v10.1.0. Their
+write-ups are kept as a record.
 
-One issue is **open**: with `tidesdb_pessimistic_locking=ON`, a transaction
-that has already written can still fail at `COMMIT` where InnoDB would succeed.
+No issue is open.
 
 Setting `tidesdb_max_open_sstables` below the live SSTable count is a
 **limitation**, not a stall any more; see the section on the open-file budget.
+
+### FIXED after v0.6.4: with pessimistic locking, a transaction that had written failed at COMMIT
+
+**Severity:** medium. **Status:** fixed after v0.6.4; needs the engine patch
+`docker/patches/tidesdb/0003-txn-get-latest-write-base.patch`.
+
+With `tidesdb_pessimistic_locking=ON`, a transaction that had already written
+and then updated or deleted a row by primary key failed at `COMMIT` with error
+1180 (`Lock deadlock; Retry transaction`) whenever another transaction had
+changed that row after its snapshot, whether or not it had waited for the row
+lock. The whole transaction was lost. InnoDB reads the latest committed row
+under the lock and commits.
+
+The cause was in the engine. At `SNAPSHOT` a write is checked at commit against
+the transaction's snapshot, which is fixed when it begins. The plugin could
+only move it by restarting the transaction, which it already did while the
+transaction had written nothing (v0.6.2); once it held writes there was no way.
+
+The patch adds two engine calls. `tidesdb_txn_get_latest` reads the newest
+committed version of a key; `tidesdb_txn_set_write_base` tells the engine a
+write of a key is based on that read, so it is checked only against versions
+committed after the read (after the first one, when the transaction reads the
+key again). Under the row lock the plugin reads the row with the
+first. It gives the base to the row's data key and to its secondary-index
+entries, which every writer commits together with the row, and only when the
+row it replaces is byte for byte the row the locking read returned. A write
+built from any other read of the row (a scan or a secondary-index lookup, at
+the snapshot) keeps the snapshot check, and so does a writer that ignores the
+row lock and commits after the locking read: those still fail, so no update
+is lost. A plain `SELECT` still reads the snapshot; `SELECT ... FOR UPDATE`
+reads the latest row, as in InnoDB. Encrypted tables keep the old behaviour.
+
+Still a conflict rather than a wait: an `INSERT` of a primary key another
+transaction inserted after the snapshot, and writes through a secondary index
+or a scan, which take no row lock.
+
+Test: `tidesdb_pessimistic_current_read`.
 
 ### FIXED in v0.6.4: large statements inside a transaction were committed part way
 
@@ -118,10 +156,9 @@ wins. What that changes for clients:
 - **`tidesdb_pessimistic_locking=ON`.** An update that finds its row by
   primary key waits for the row lock, then reads the committed row and
   succeeds, as on InnoDB. Since v0.6.2 that holds whether or not it had to
-  wait for the lock. Two cases can still return a conflict error:
-  - a transaction that has already written, then locks a row another
-    connection changed after its snapshot;
-  - writes through a secondary index or a scan.
+  wait for the lock, and since the fix after v0.6.4 also when the transaction
+  has already written. Writes through a secondary index or a scan can still
+  return a conflict error.
 
   The row locks cover only primary-key lookups and `INSERT` with a user
   primary key.

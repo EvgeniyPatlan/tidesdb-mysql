@@ -88,9 +88,14 @@ git clone --depth=1 --branch mysql-9.7.0 \
 git clone --depth=1 --branch v10.2.2 \
     https://github.com/tidesdb/tidesdb.git tidesdb >/dev/null
 
-# TidesDB static archive (engine shipped unpatched as of v9.3.0: walfix landed
-# in v9.2.5, the bloom_filter_new UAF from PR #626 in v9.3.0).
+# TidesDB static archive, with the same local patches as the Docker images
+# (docker/patches/tidesdb/*.patch; see the note in docker/Dockerfile.mysql).
 cd tidesdb
+for p in /repo/docker/patches/tidesdb/*.patch; do
+    [ -e "$p" ] || continue
+    echo "[builder] applying $p"
+    git apply --check "$p" && git apply "$p"
+done
 cmake -S . -B build-static \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \

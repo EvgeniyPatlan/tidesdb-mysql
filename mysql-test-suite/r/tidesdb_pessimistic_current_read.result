@@ -1,0 +1,162 @@
+call mtr.add_suppression("\\[TIDESDB\\].*TDB_ERR_CONFLICT");
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1,0),(2,0);
+CREATE TABLE s (id INT PRIMARY KEY, v INT, w INT, KEY kv (v), UNIQUE KEY uw (w))
+ENGINE=TIDESDB;
+INSERT INTO s VALUES (1,0,100),(2,0,200);
+# ---- written first, then the row changed by a peer, no wait ----
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+UPDATE t SET v = v + 10 WHERE id = 1;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+1	11
+2	1
+# ---- the same with autocommit=0 ----
+UPDATE t SET v = 0;
+SET autocommit = 0;
+UPDATE t SET v = v + 1 WHERE id = 2;
+UPDATE t SET v = v + 10 WHERE id = 1;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SET autocommit = 1;
+SELECT * FROM t ORDER BY id;
+id	v
+1	11
+2	1
+# ---- written first, then waited for the peer's row lock ----
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 10 WHERE id = 1;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+1	11
+2	1
+# ---- SELECT ... FOR UPDATE reads the latest row, then UPDATE ----
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+UPDATE t SET v = v + 10 WHERE id = 1;
+# a plain read keeps the snapshot, a locking read sees conB's commit
+SELECT * FROM t WHERE id = 1;
+id	v
+1	0
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+id	v
+1	10
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+1	11
+2	1
+# ---- secondary and UNIQUE indexes: the peer moved the entries ----
+BEGIN;
+UPDATE s SET v = v + 1 WHERE id = 2;
+UPDATE s SET v = 10, w = 110 WHERE id = 1;
+UPDATE s SET v = v + 1, w = w + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM s ORDER BY id;
+id	v	w
+1	11	111
+2	1	200
+SELECT id, v FROM s FORCE INDEX (kv) ORDER BY v, id;
+id	v
+2	1
+1	11
+SELECT id, w FROM s FORCE INDEX (uw) ORDER BY w, id;
+id	w
+1	111
+2	200
+SELECT COUNT(*) AS stale_v FROM s FORCE INDEX (kv) WHERE v IN (0, 10) AND id = 1;
+stale_v
+0
+SELECT COUNT(*) AS stale_w FROM s FORCE INDEX (uw) WHERE w IN (100, 110);
+stale_w
+0
+# the UNIQUE value conA freed is free again
+INSERT INTO s VALUES (3, 0, 110);
+DELETE FROM s WHERE id = 3;
+# ---- DELETE of a row the peer changed ----
+BEGIN;
+UPDATE s SET v = v + 1 WHERE id = 2;
+UPDATE s SET v = 20, w = 120 WHERE id = 1;
+DELETE FROM s WHERE id = 1;
+COMMIT;
+SELECT * FROM s ORDER BY id;
+id	v	w
+2	2	200
+SELECT COUNT(*) AS left_in_kv FROM s FORCE INDEX (kv) WHERE v = 20;
+left_in_kv
+0
+SELECT COUNT(*) AS left_in_uw FROM s FORCE INDEX (uw) WHERE w = 120;
+left_in_uw
+0
+# ---- a writer that skips the row lock still conflicts ----
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+id	v
+1	0
+# a table scan takes no row lock
+UPDATE t IGNORE INDEX (PRIMARY) SET v = v + 100 WHERE id = 1;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+Got one of the listed errors
+# conA rolled back; conB's update is kept
+SELECT * FROM t ORDER BY id;
+id	v
+1	100
+2	0
+# ---- a row locked with FOR UPDATE, then written from a stale read ----
+# The write must not be excused by the locking read: here the UPDATE
+# finds the row through a secondary index, at the snapshot, and would
+# overwrite conB's commit. It has to fail instead.
+CREATE TABLE u (id INT PRIMARY KEY, v INT, w INT, KEY kv (v)) ENGINE=TIDESDB;
+INSERT INTO u VALUES (5, 1, 0);
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+UPDATE u SET v = 2, w = w + 10 WHERE id = 5;
+SELECT * FROM u WHERE id = 5 FOR UPDATE;
+id	v	w
+5	2	10
+UPDATE u FORCE INDEX (kv) SET w = w + 1 WHERE v = 1;
+COMMIT;
+Got one of the listed errors
+SELECT * FROM u;
+id	v	w
+5	2	10
+SELECT id, v FROM u FORCE INDEX (kv) ORDER BY v;
+id	v
+5	2
+# ---- INSERT of a key seen with FOR UPDATE but not in the snapshot ----
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+INSERT INTO u VALUES (7, 7, 7);
+SELECT * FROM u WHERE id = 7 FOR UPDATE;
+id	v	w
+7	7	7
+# the duplicate check reads the snapshot, so the INSERT itself passes;
+# the commit must fail rather than overwrite conB's row
+INSERT INTO u VALUES (7, 70, 70);
+COMMIT;
+Got one of the listed errors
+SELECT * FROM u ORDER BY id;
+id	v	w
+5	2	10
+7	7	7
+SELECT * FROM t ORDER BY id;
+id	v
+1	0
+2	0
+DROP TABLE t, s, u;
+# Done.

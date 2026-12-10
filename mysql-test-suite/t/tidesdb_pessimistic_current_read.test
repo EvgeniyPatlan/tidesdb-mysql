@@ -1,0 +1,170 @@
+--source suite/tidesdb/include/have_tidesdb.inc
+#
+# With tidesdb_pessimistic_locking=ON, a transaction that has already written
+# and then locks a row another transaction changed after its snapshot must
+# read that row's latest committed version and commit, as in InnoDB.
+#
+# tidesdb_pessimistic_stale_snapshot covers a transaction that has not
+# written yet: the plugin restarts it for a fresh snapshot. A transaction
+# that holds writes cannot restart, so the read under the row lock is a
+# locking read (tidesdb_txn_get_latest) and the write of that row is checked
+# from the read instead of from the snapshot (tidesdb_txn_set_write_base).
+# Before that, every case below failed at COMMIT with error 1180 and lost
+# the transaction.
+#
+# What must still fail: a writer that does not take the row lock (a table
+# scan) and commits after the locking read, a write built from a stale read
+# of a row that was locked earlier, and an INSERT of a key that is not in
+# the snapshot.
+#
+
+call mtr.add_suppression("\\[TIDESDB\\].*TDB_ERR_CONFLICT");
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=TIDESDB;
+INSERT INTO t VALUES (1,0),(2,0);
+CREATE TABLE s (id INT PRIMARY KEY, v INT, w INT, KEY kv (v), UNIQUE KEY uw (w))
+  ENGINE=TIDESDB;
+INSERT INTO s VALUES (1,0,100),(2,0,200);
+
+connect (conA, localhost, root,,);
+connect (conB, localhost, root,,);
+
+--echo # ---- written first, then the row changed by a peer, no wait ----
+connection conA;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+connection conB;
+UPDATE t SET v = v + 10 WHERE id = 1;
+connection conA;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- the same with autocommit=0 ----
+UPDATE t SET v = 0;
+SET autocommit = 0;
+UPDATE t SET v = v + 1 WHERE id = 2;
+connection conB;
+UPDATE t SET v = v + 10 WHERE id = 1;
+connection conA;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SET autocommit = 1;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- written first, then waited for the peer's row lock ----
+UPDATE t SET v = 0;
+connection conB;
+BEGIN;
+UPDATE t SET v = v + 10 WHERE id = 1;
+connection conA;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+send UPDATE t SET v = v + 1 WHERE id = 1;
+connection conB;
+let $wait_condition= SELECT COUNT(*) = 1 FROM performance_schema.threads WHERE PROCESSLIST_INFO = 'UPDATE t SET v = v + 1 WHERE id = 1';
+--source include/wait_condition.inc
+COMMIT;
+connection conA;
+reap;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- SELECT ... FOR UPDATE reads the latest row, then UPDATE ----
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+connection conB;
+UPDATE t SET v = v + 10 WHERE id = 1;
+connection conA;
+--echo # a plain read keeps the snapshot, a locking read sees conB's commit
+SELECT * FROM t WHERE id = 1;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+UPDATE t SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- secondary and UNIQUE indexes: the peer moved the entries ----
+BEGIN;
+UPDATE s SET v = v + 1 WHERE id = 2;
+connection conB;
+UPDATE s SET v = 10, w = 110 WHERE id = 1;
+connection conA;
+UPDATE s SET v = v + 1, w = w + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM s ORDER BY id;
+SELECT id, v FROM s FORCE INDEX (kv) ORDER BY v, id;
+SELECT id, w FROM s FORCE INDEX (uw) ORDER BY w, id;
+SELECT COUNT(*) AS stale_v FROM s FORCE INDEX (kv) WHERE v IN (0, 10) AND id = 1;
+SELECT COUNT(*) AS stale_w FROM s FORCE INDEX (uw) WHERE w IN (100, 110);
+--echo # the UNIQUE value conA freed is free again
+INSERT INTO s VALUES (3, 0, 110);
+DELETE FROM s WHERE id = 3;
+
+--echo # ---- DELETE of a row the peer changed ----
+BEGIN;
+UPDATE s SET v = v + 1 WHERE id = 2;
+connection conB;
+UPDATE s SET v = 20, w = 120 WHERE id = 1;
+connection conA;
+DELETE FROM s WHERE id = 1;
+COMMIT;
+SELECT * FROM s ORDER BY id;
+SELECT COUNT(*) AS left_in_kv FROM s FORCE INDEX (kv) WHERE v = 20;
+SELECT COUNT(*) AS left_in_uw FROM s FORCE INDEX (uw) WHERE w = 120;
+
+--echo # ---- a writer that skips the row lock still conflicts ----
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+connection conB;
+--echo # a table scan takes no row lock
+UPDATE t IGNORE INDEX (PRIMARY) SET v = v + 100 WHERE id = 1;
+connection conA;
+UPDATE t SET v = v + 1 WHERE id = 1;
+--error ER_ERROR_DURING_COMMIT,ER_LOCK_DEADLOCK
+COMMIT;
+--echo # conA rolled back; conB's update is kept
+SELECT * FROM t ORDER BY id;
+
+--echo # ---- a row locked with FOR UPDATE, then written from a stale read ----
+--echo # The write must not be excused by the locking read: here the UPDATE
+--echo # finds the row through a secondary index, at the snapshot, and would
+--echo # overwrite conB's commit. It has to fail instead.
+CREATE TABLE u (id INT PRIMARY KEY, v INT, w INT, KEY kv (v)) ENGINE=TIDESDB;
+INSERT INTO u VALUES (5, 1, 0);
+UPDATE t SET v = 0;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+connection conB;
+UPDATE u SET v = 2, w = w + 10 WHERE id = 5;
+connection conA;
+SELECT * FROM u WHERE id = 5 FOR UPDATE;
+UPDATE u FORCE INDEX (kv) SET w = w + 1 WHERE v = 1;
+--error ER_ERROR_DURING_COMMIT,ER_LOCK_DEADLOCK
+COMMIT;
+SELECT * FROM u;
+SELECT id, v FROM u FORCE INDEX (kv) ORDER BY v;
+
+--echo # ---- INSERT of a key seen with FOR UPDATE but not in the snapshot ----
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 2;
+connection conB;
+INSERT INTO u VALUES (7, 7, 7);
+connection conA;
+SELECT * FROM u WHERE id = 7 FOR UPDATE;
+--echo # the duplicate check reads the snapshot, so the INSERT itself passes;
+--echo # the commit must fail rather than overwrite conB's row
+INSERT INTO u VALUES (7, 70, 70);
+--error ER_ERROR_DURING_COMMIT,ER_LOCK_DEADLOCK
+COMMIT;
+SELECT * FROM u ORDER BY id;
+SELECT * FROM t ORDER BY id;
+
+disconnect conA;
+disconnect conB;
+connection default;
+DROP TABLE t, s, u;
+--source suite/tidesdb/include/cleanup_tidesdb.inc
+--echo # Done.
