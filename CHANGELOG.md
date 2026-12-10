@@ -2,6 +2,53 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.4] — TidesDB 10.2.2
+
+**Upgrade if you run large writes inside transactions.** In v0.6.3 and
+earlier, a large `INSERT ... SELECT`, multi-row `INSERT`, `LOAD DATA` or
+`DELETE` inside `BEGIN ... COMMIT` (or with `autocommit=0`) was committed part
+way, so `ROLLBACK` did not undo it. A drop-in upgrade from v0.6.3: the on-disk
+format and the bundled engine are unchanged.
+
+### Fixed
+
+- **`ROLLBACK` did not undo a large statement inside a transaction**
+  ([#39](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/39)). Bulk
+  inserts and deletes committed the engine transaction every 500 operations,
+  counting each secondary-index entry, even inside an explicit transaction.
+  Once a statement crossed that point, `ROLLBACK` left its writes and every
+  earlier write of the transaction in place, other connections saw them before
+  `COMMIT`, `ROLLBACK TO SAVEPOINT` could not undo them, and a failed statement
+  rolled back the whole transaction. On a table with four secondary indexes
+  this took about 100 rows. Bulk `UPDATE` was not affected. Inside a
+  multi-statement transaction every statement now stays in the one engine
+  transaction, as on InnoDB.
+
+### Changed
+
+- **A large transaction holds its write set in memory until `COMMIT`.**
+  TidesDB 10 has no cap on a transaction's size; a 1M-row `INSERT ... SELECT`
+  with one secondary index took about 90 MB more than the same statement in
+  autocommit. Autocommit statements and DDL that copies rows
+  (`ALTER TABLE ... COPY`, `CREATE TABLE ... SELECT`) still commit every 500
+  operations.
+
+### Validation
+
+- MTR with binlog on and off, plus the ASAN job, all pass. New test
+  `tidesdb_rollback_large_txn` covers `INSERT ... SELECT`, `LOAD DATA`, bulk
+  `DELETE` and `UPDATE` under `ROLLBACK`, visibility to another connection
+  before `COMMIT`, savepoints, and a failed 2000-row statement that undoes only
+  itself.
+
+### Known issues
+
+- **With `tidesdb_pessimistic_locking=ON`, a transaction that has already
+  written** can still fail at `COMMIT` where InnoDB would wait. Unchanged from
+  v0.6.2.
+- **An open-file budget below the SSTable count** makes reads and index builds
+  wait and time out. See KNOWN-ISSUES.md.
+
 ## [0.6.3] — TidesDB 10.2.2
 
 **Upgrade if you add indexes to tables that already hold rows.** In v0.6.2 and
