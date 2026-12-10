@@ -5,7 +5,7 @@ that affect `tidesdb-mysql` users.
 
 ## Current: bundled on TidesDB v10.2.2 — no patches carried, one issue open
 
-As of release **v0.6.3** the engine is pinned to **TidesDB v10.2.2**, unpatched.
+As of release **v0.6.4** the engine is pinned to **TidesDB v10.2.2**, unpatched.
 The v0.5.0 patch and the bulk-loader issue below are both resolved by the
 engine's move from a fingerprint reservation table to exact per-key claims in
 v10.1.0. Their write-ups are kept as a record.
@@ -16,11 +16,10 @@ that has already written can still fail at `COMMIT` where InnoDB would succeed.
 Setting `tidesdb_max_open_sstables` below the live SSTable count is a
 **limitation**, not a stall any more; see the section on the open-file budget.
 
-### OPEN: a failed statement of 500+ rows inside a transaction is not fully undone
+### FIXED in v0.6.4: large statements inside a transaction were committed part way
 
-**Severity:### FIXED after v0.6.3: large statements inside a transaction were committed part way
-
-**Severity:** high. **Status:** fixed after v0.6.3, plugin-side.
+**Severity:** high. **Status:** fixed in v0.6.4, plugin-side
+([#39](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/39)).
 
 Bulk `INSERT` (`INSERT ... SELECT`, multi-row `INSERT`, `LOAD DATA`) and bulk
 `DELETE` committed the engine transaction every 500 operations
@@ -45,8 +44,9 @@ Autocommit statements and DDL that copies rows (`ALTER TABLE ... COPY`,
 
 Test: `tidesdb_rollback_large_txn`.
 
+### LIMITATION: an open-file budget below the SSTable count slows reads and index builds
 
-tus:** the stall reported in
+**Status:** the stall reported in
 [#12](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/12) no longer
 reproduces (closed). With the default budget nothing below applies. Index
 builds no longer fail here; they wait
