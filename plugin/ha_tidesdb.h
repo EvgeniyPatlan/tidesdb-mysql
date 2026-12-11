@@ -696,16 +696,12 @@ class ha_tidesdb : public handler
     uchar current_pk_buf_[MAX_KEY_LENGTH];
     uint current_pk_len_;
 
-    /* The last locking read of this handler (fetch_row_by_pk with
-       for_update): the row's PK, its stored bytes, and the sequence they are
-       current as of. lock_read_seq_ is 0 when there is none to use. */
+    /* Last locking read (fetch_row_by_pk with for_update); seq 0 = none. */
     uchar lock_read_pk_[MAX_KEY_LENGTH];
     uint lock_read_pk_len_ = 0;
     std::string lock_read_row_;
     uint64_t lock_read_seq_ = 0;
 
-    /* The write base of the row update_row/delete_row is writing, from
-       load_row_base; 0 when its writes keep the snapshot check. */
     uint64_t row_write_base_ = 0;
 
     /* Reusable buffer for serialize_row (retains heap capacity) */
@@ -924,13 +920,10 @@ class ha_tidesdb : public handler
     uint sec_idx_key(uint idx, const uchar *record, uchar *out);
 
     /* Fetch a row by its PK bytes into buf; sets current_pk + last_row.
-       for_update: the caller holds the row lock -- a locking read, which
-       returns the newest committed row (tidesdb_txn_get_latest) and keeps it
-       in lock_read_* for load_row_base. */
+       for_update: caller holds the row lock; read the latest committed row. */
     int fetch_row_by_pk(tidesdb_txn_t *txn, const uchar *pk, uint pk_len, uchar *buf,
                         bool for_update = false);
 
-    /* See the comment above their definitions, before update_row. */
     void load_row_base(const uchar *pk, uint pk_len, const uchar *record);
     void base_row_write(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uchar *key,
                         uint key_len);

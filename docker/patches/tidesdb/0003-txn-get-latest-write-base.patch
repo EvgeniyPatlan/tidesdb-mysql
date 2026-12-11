@@ -3,69 +3,44 @@ txn: a latest read, and a per-key write base for writes based on it
 Against TidesDB v10.2.2. Carried by tidesdb-mysql until upstream has an
 equivalent; see KNOWN-ISSUES.md.
 
-At SNAPSHOT and above a write is refused at commit when any version of its
-key committed after the transaction's snapshot. A caller that serialises
-writers of a key with its own lock (tidesdb-mysql's row locks with
-tidesdb_pessimistic_locking=ON) has no way to say "I read the latest version
-under my lock and wrote from it; validate my write from there": the snapshot
-is fixed at begin and the only way to move it is to restart the
-transaction, losing its writes. So a transaction that had already written
-and then locked a row another transaction changed after its snapshot always
-failed at COMMIT, where a lock-based engine reads the latest row and
-succeeds.
+At SNAPSHOT a write fails at commit if its key changed after the snapshot,
+which is fixed at begin. A caller that serialises writers of a key with its
+own lock (tidesdb-mysql row locks) cannot validate a write from the latest
+version it read under that lock without restarting the transaction and
+losing its writes.
 
-New calls:
-  tidesdb_txn_get_latest      -- read the newest decided version of a key
-                                 and the sequence it is current as of; notes
-                                 nothing
-  tidesdb_txn_set_write_base  -- after writing a key from such a read (or a
-                                 key every writer commits beside it, such as
-                                 a row's index entries), validate writes of
-                                 it from that sequence instead of from the
-                                 snapshot
+  tidesdb_txn_get_latest      read the newest committed version of a key
+                              and the sequence it is current as of
+  tidesdb_txn_set_write_base  check later writes of the key at commit from
+                              that sequence instead of from the snapshot
 
-txn_validate_writes probes each point write from max(snapshot, base). The
-lowest base requested for a key is kept, a base at or below the snapshot is
-kept as the snapshot, and a rollback to a savepoint puts the bases back as
-they stood at the savepoint, so a base cannot outlive the write it was given
-for and excuse a later write based on an older read. A base that cannot be
-lowered for lack of memory aborts the transaction, and lowering the snapshot
-with tdb_txn_pin_snapshot drops the bases. A base is also
-never set above the first latest read of the key in the transaction, so a
-writer that committed between two latest reads (it ignored the caller's
-lock) still conflicts. Any commit after the base conflicts. Bases and
-first-read marks count towards the transaction's memory.
-Range deletes are unchanged. Transactions that never call these allocate
-nothing and validate as before.
+The lowest base per key is kept, capped at the key's first latest read, and
+rolled back with savepoints; tdb_txn_pin_snapshot drops all bases. A failed
+base update aborts the transaction. Transactions that never call these
+allocate nothing and validate as before.
 
 Tests: six new cases in test/txn_api__tests.c.
 
 diff --git a/include/db.h b/include/db.h
-index 02b0227..0bac8c6 100644
+index 02b0227..a78396f 100644
 --- a/include/db.h
 +++ b/include/db.h
-@@ -975,6 +975,58 @@ int tidesdb_txn_get(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8
+@@ -975,6 +975,42 @@ int tidesdb_txn_get(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8
  int tidesdb_txn_get_ttl(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
                          size_t key_size, time_t *ttl);
  
 +/**
 + * tidesdb_txn_get_latest
-+ * read the newest committed version of a key rather than the one at the transaction snapshot, and
-+ * the sequence it is current as of. notes nothing by itself; see tidesdb_txn_set_write_base.
-+ *
-+ * meant for a caller that serialises writers of the key with its own lock (a row lock, say) and
-+ * reads under that lock, as a locking read in a lock-based database does. the transaction's own
-+ * buffered write is returned as in tidesdb_txn_get, with seq set to the sequence that write is
-+ * already validated from. the first latest read of a key is remembered for the life of the
-+ * transaction; see tidesdb_txn_set_write_base. below snapshot isolation this is tidesdb_txn_get
-+ * with seq 0
++ * read the newest committed version of a key instead of the snapshot's, for a caller that holds
++ * its own lock on the key. the transaction's own write is returned as in tidesdb_txn_get. below
++ * snapshot isolation this is tidesdb_txn_get with seq 0
 + * @param txn transaction
 + * @param cf target column family
 + * @param key key data
 + * @param key_size size of key in bytes
 + * @param value out -- newly allocated value the caller frees
 + * @param value_size out -- size of value in bytes
-+ * @param seq out, may be NULL -- the sequence the result is current as of, also on
++ * @param seq out, may be NULL -- the sequence to pass to tidesdb_txn_set_write_base, also on
 + * TDB_ERR_NOT_FOUND
 + * @return the codes of tidesdb_txn_get
 + */
@@ -74,21 +49,11 @@ index 02b0227..0bac8c6 100644
 +
 +/**
 + * tidesdb_txn_set_write_base
-+ * validate the writes of a key at commit from base instead of from the snapshot. at snapshot
-+ * isolation and above a write is refused when the key has a version committed after the snapshot;
-+ * with a base, only a version committed after base refuses it.
-+ *
-+ * the caller promises that what it writes to the key is based on the key as it stood at base: it
-+ * read the key with tidesdb_txn_get_latest at that sequence and wrote from that value, or the key
-+ * is one that every writer writes in the same commit as such a key (the index entries of a row, say).
-+ * call it after the write. a write committed by anyone after base still conflicts, so nothing is
-+ * lost as long as the promise holds.
-+ *
-+ * the lowest base noted for a key is kept, a base at or below the snapshot changes nothing, and a
-+ * rollback to a savepoint puts the bases back as they stood at the savepoint. a base is never
-+ * set above the first tidesdb_txn_get_latest of the key in this transaction: a writer that
-+ * committed between two latest reads ignored the caller's lock, and the caller may have acted on the
-+ * first read. below snapshot isolation this does nothing
++ * after writing a key from a tidesdb_txn_get_latest read, check the write at commit against
++ * versions committed after base instead of after the snapshot. also valid for a key every writer
++ * commits together with such a key, such as a row's index entries. the lowest base for a key is
++ * kept, it is capped at the first tidesdb_txn_get_latest of the key, and a rollback to a savepoint
++ * drops the bases noted after it. below snapshot isolation this does nothing
 + * @param txn transaction
 + * @param cf target column family
 + * @param key key data
@@ -104,10 +69,10 @@ index 02b0227..0bac8c6 100644
   * tidesdb_txn_get_notrack
   * read a key at the transaction snapshot without recording it into the conflict footprint, for
 diff --git a/src/db.c b/src/db.c
-index c38f3a2..d34df19 100644
+index c38f3a2..c8d5d1c 100644
 --- a/src/db.c
 +++ b/src/db.c
-@@ -451,6 +451,20 @@ void tidesdb_iter_free(tidesdb_iter_t *iter)
+@@ -451,6 +451,21 @@ void tidesdb_iter_free(tidesdb_iter_t *iter)
      engine_iter_free(iter);
  }
  
@@ -115,7 +80,8 @@ index c38f3a2..d34df19 100644
 +                           size_t key_size, uint8_t **value, size_t *value_size, uint64_t *seq)
 +{
 +    if (!txn || !cf) return TDB_ERR_INVALID_ARGS;
-+    return tdb_public_rc(engine_txn_get_latest(txn, (cf_t *)cf, key, key_size, value, value_size, seq));
++    return tdb_public_rc(
++        engine_txn_get_latest(txn, (cf_t *)cf, key, key_size, value, value_size, seq));
 +}
 +
 +int tidesdb_txn_set_write_base(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
@@ -129,7 +95,7 @@ index c38f3a2..d34df19 100644
                              size_t key_size, uint8_t **value, size_t *value_size)
  {
 diff --git a/src/engine/engine.h b/src/engine/engine.h
-index e47647d..4dfc9db 100644
+index e47647d..1331cb7 100644
 --- a/src/engine/engine.h
 +++ b/src/engine/engine.h
 @@ -548,6 +548,20 @@ void engine_txn_free(tidesdb_txn_t *txn);
@@ -138,14 +104,14 @@ index e47647d..4dfc9db 100644
  
 +/**
 + * engine_txn_get_latest
-+ * read the newest decided version of a key; see tidesdb_txn_get_latest
++ * see tidesdb_txn_get_latest
 + */
 +int engine_txn_get_latest(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
 +                          uint8_t **value, size_t *value_size, uint64_t *seq);
 +
 +/**
 + * engine_txn_set_write_base
-+ * validate writes of a key from base; see tidesdb_txn_set_write_base
++ * see tidesdb_txn_set_write_base
 + */
 +int engine_txn_set_write_base(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
 +                              uint64_t base);
@@ -180,7 +146,7 @@ index d99ff8e..3f745d6 100644
                             uint8_t **value, size_t *value_size)
  {
 diff --git a/src/txn/txn.c b/src/txn/txn.c
-index 208849e..3bcaef2 100644
+index 208849e..6a1540a 100644
 --- a/src/txn/txn.c
 +++ b/src/txn/txn.c
 @@ -148,10 +148,13 @@ void tdb_txn_free(tdb_txn_t *txn)
@@ -197,11 +163,10 @@ index 208849e..3bcaef2 100644
      free(txn);
  }
  
-@@ -501,6 +504,139 @@ int tdb_txn_record_scan(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *lo, si
+@@ -501,6 +504,114 @@ int tdb_txn_record_scan(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *lo, si
          atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire));
  }
  
-+/* the sequence stored for a key in one of the per-key sets, if any */
 +static int txn_seq_lookup(const tidesdb_writeset_t *set, uint32_t cf_index, const uint8_t *key,
 +                          size_t key_size, uint64_t *seq)
 +{
@@ -214,7 +179,7 @@ index 208849e..3bcaef2 100644
 +    return 1;
 +}
 +
-+/* store seq for a key unless a lower or equal one is stored already */
++/* store seq for a key unless a lower one is stored */
 +static int txn_seq_keep_lowest(tidesdb_writeset_t **set, uint32_t cf_index, const uint8_t *key,
 +                               size_t key_size, uint64_t seq)
 +{
@@ -229,28 +194,13 @@ index 208849e..3bcaef2 100644
 +                                -1, 0);
 +}
 +
-+/* the write base noted for a key, if any */
-+static int txn_base_lookup(const tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
-+                           size_t key_size, uint64_t *base)
-+{
-+    return txn_seq_lookup(txn->bases, cf_index, key, key_size, base);
-+}
-+
 +uint64_t txn_write_floor(const tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
 +                         size_t key_size)
 +{
 +    const uint64_t snapshot = atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire);
 +    uint64_t base = 0;
-+    if (txn_base_lookup(txn, cf_index, key, key_size, &base) && base > snapshot) return base;
++    if (txn_seq_lookup(txn->bases, cf_index, key, key_size, &base) && base > snapshot) return base;
 +    return snapshot;
-+}
-+
-+/* note a write base for a key. the lowest noted wins, so a second based write of the key cannot
-+ * excuse a commit the first one would have refused */
-+static int txn_note_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
-+                         uint64_t base)
-+{
-+    return txn_seq_keep_lowest(&txn->bases, cf_index, key, key_size, base);
 +}
 +
 +int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
@@ -261,8 +211,7 @@ index 208849e..3bcaef2 100644
 +    const int active = txn_require_active(txn);
 +    if (active != TDB_SUCCESS) return active;
 +
-+    /* below snapshot nothing validates a write, so there is no base to hand out, and an ordinary
-+     * read already returns the latest */
++    /* below snapshot writes are not validated and an ordinary read returns the latest */
 +    if (txn->isolation < TDB_ISOLATION_SNAPSHOT)
 +    {
 +        if (seq) *seq = 0;
@@ -270,8 +219,7 @@ index 208849e..3bcaef2 100644
 +                            NULL, 1);
 +    }
 +
-+    /* the transaction's own write wins, as in any read. what it was based on is what a write of
-+     * the key is already validated from, so that is the base handed out */
++    /* own write: hand out the floor that write is already checked from */
 +    tidesdb_writeset_op_t own;
 +    if (tidesdb_writeset_lookup(txn->writeset, cf_index, key, key_size, &own))
 +    {
@@ -280,17 +228,14 @@ index 208849e..3bcaef2 100644
 +                            NULL, 1);
 +    }
 +
-+    /* the newest decided version. the transaction's own snapshot holds the reclamation floor at or
-+     * below this ceiling, and a collection keeps every version above the floor and the newest at
-+     * it, so the version found here cannot be collected while the transaction lives */
++    /* the transaction's snapshot holds the reclamation floor, so this version stays readable */
 +    const uint64_t latest = tidesdb_mvcc_visible_seq(txn->clock);
 +    const int rc = txn_get_store(txn, cf_index, key, key_size, sources, num_sources, latest, value,
 +                                 value_size, NULL, 1);
 +    if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND) return rc;
 +
-+    /* remember the first latest read of the key. a caller reads again under a lock it already
-+     * holds, and a writer that ignored the lock may have committed in between; the base it then
-+     * asks for is held down to this first read, so that commit still conflicts */
++    /* keep the first latest read: a writer that ignored the caller's lock and committed before a
++     * second read must still conflict */
 +    const int mrc = txn_seq_keep_lowest(&txn->read_marks, cf_index, key, key_size, latest);
 +    if (mrc != TDB_SUCCESS)
 +    {
@@ -306,28 +251,24 @@ index 208849e..3bcaef2 100644
 +    return rc;
 +}
 +
-+int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
-+                           size_t key_size, uint64_t base)
++int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
++                           uint64_t base)
 +{
 +    if (!key || key_size == 0) return TDB_ERR_INVALID_ARGS;
 +    const int active = txn_require_active(txn);
 +    if (active != TDB_SUCCESS) return active;
 +    if (txn->isolation < TDB_ISOLATION_SNAPSHOT) return TDB_SUCCESS;
-+    /* a base above what is decided would excuse a commit not yet made */
 +    if (base > tidesdb_mvcc_visible_seq(txn->clock)) return TDB_ERR_INVALID_ARGS;
-+    /* a base at or below the snapshot means the snapshot check. it is still noted, at the
-+     * snapshot, so that a higher base noted for the key later cannot raise the floor past it */
 +    const uint64_t snapshot = atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire);
-+    /* never above the first latest read of the key: whatever committed after it was not seen by
-+     * whoever acted on that read */
 +    uint64_t first = 0;
 +    if (txn_seq_lookup(txn->read_marks, cf_index, key, key_size, &first) && first < base)
 +        base = first;
-+    const int rc = txn_note_base(txn, cf_index, key, key_size, base > snapshot ? base : snapshot);
++    /* noted even at the snapshot, so a later higher base cannot raise the floor */
++    const int rc = txn_seq_keep_lowest(&txn->bases, cf_index, key, key_size,
++                                       base > snapshot ? base : snapshot);
 +    if (rc != TDB_SUCCESS)
 +    {
-+        /* a base that could not be lowered would leave a higher one in force, excusing commits
-+         * this write was not based on; the transaction ends instead */
++        /* a higher base left in force would excuse commits this write did not see */
 +        txn->state = TDB_TXN_ABORTED;
 +        txn_leave_registry(txn);
 +    }
@@ -337,7 +278,7 @@ index 208849e..3bcaef2 100644
  int tdb_txn_get_notrack(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
                          const tidesdb_source_t *sources, int num_sources, uint8_t **value,
                          size_t *value_size)
-@@ -551,12 +687,14 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
+@@ -551,12 +662,14 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
      if (active != TDB_SUCCESS) return active;
  
      const int count = tidesdb_writeset_count(txn->writeset);
@@ -352,18 +293,17 @@ index 208849e..3bcaef2 100644
          return TDB_SUCCESS;
      }
  
-@@ -569,6 +707,10 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
+@@ -569,6 +682,9 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
          int *grown_counts = realloc(txn->sp_counts, (size_t)new_cap * sizeof(*grown_counts));
          if (!grown_counts) return TDB_ERR_MEMORY;
          txn->sp_counts = grown_counts;
-+        int *grown_bases =
-+            realloc(txn->sp_base_counts, (size_t)new_cap * sizeof(*grown_bases));
++        int *grown_bases = realloc(txn->sp_base_counts, (size_t)new_cap * sizeof(*grown_bases));
 +        if (!grown_bases) return TDB_ERR_MEMORY;
 +        txn->sp_base_counts = grown_bases;
          txn->sp_cap = new_cap;
      }
  
-@@ -576,6 +718,7 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
+@@ -576,6 +692,7 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
      if (!copy) return TDB_ERR_MEMORY;
      txn->sp_names[txn->num_sp] = copy;
      txn->sp_counts[txn->num_sp] = count;
@@ -371,21 +311,19 @@ index 208849e..3bcaef2 100644
      txn->num_sp++;
      return TDB_SUCCESS;
  }
-@@ -591,7 +734,12 @@ int tdb_txn_rollback_to_savepoint(tdb_txn_t *txn, const char *name)
+@@ -591,7 +708,10 @@ int tdb_txn_rollback_to_savepoint(tdb_txn_t *txn, const char *name)
  
      /* a set that could not be rebuilt whole after the truncation is not one this transaction may go
       * on reading through, so the transaction ends here rather than read past its own writes */
 -    if (tidesdb_writeset_truncate(txn->writeset, txn->sp_counts[idx]) != TDB_SUCCESS)
-+    /* the write bases go back to where they stood at the savepoint with the writes they were given
-+     * for: a base noted for a discarded write cannot stay to excuse a later write of the key based
-+     * on an older read */
++    /* bases go with the writes they were noted for */
 +    if (tidesdb_writeset_truncate(txn->writeset, txn->sp_counts[idx]) != TDB_SUCCESS ||
 +        (txn->bases &&
 +         tidesdb_writeset_truncate(txn->bases, txn->sp_base_counts[idx]) != TDB_SUCCESS))
      {
          txn->state = TDB_TXN_ABORTED;
          txn_leave_registry(txn);
-@@ -619,6 +767,7 @@ int tdb_txn_release_savepoint(tdb_txn_t *txn, const char *name)
+@@ -619,6 +739,7 @@ int tdb_txn_release_savepoint(tdb_txn_t *txn, const char *name)
      {
          txn->sp_names[i] = txn->sp_names[i + 1];
          txn->sp_counts[i] = txn->sp_counts[i + 1];
@@ -393,15 +331,13 @@ index 208849e..3bcaef2 100644
      }
      txn->num_sp--;
      return TDB_SUCCESS;
-@@ -639,7 +788,15 @@ int tdb_txn_pin_snapshot(tdb_txn_t *txn, const uint64_t seq)
+@@ -639,7 +760,13 @@ int tdb_txn_pin_snapshot(tdb_txn_t *txn, const uint64_t seq)
      if (!txn || txn->isolation < TDB_ISOLATION_REPEATABLE_READ) return TDB_ERR_INVALID_ARGS;
  
      if (seq < atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire))
 +    {
          atomic_store_explicit(&txn->snapshot_seq, seq, memory_order_release);
-+        /* a base was stored no lower than the old snapshot; under the new one it would excuse
-+         * commits between the two that no write here was based on. without it the writes are
-+         * checked from the snapshot, which is never wrong, only stricter */
++        /* bases may sit above the new snapshot; dropping them only makes the check stricter */
 +        tidesdb_writeset_free(txn->bases);
 +        txn->bases = NULL;
 +        for (int i = 0; i < txn->num_sp; i++) txn->sp_base_counts[i] = 0;
@@ -409,7 +345,7 @@ index 208849e..3bcaef2 100644
      return TDB_SUCCESS;
  }
  
-@@ -661,5 +818,6 @@ tidesdb_writeset_t *tdb_txn_writeset(tdb_txn_t *txn)
+@@ -661,5 +788,6 @@ tidesdb_writeset_t *tdb_txn_writeset(tdb_txn_t *txn)
  int64_t tdb_txn_mem_bytes(const tdb_txn_t *txn)
  {
      if (!txn) return 0;
@@ -418,21 +354,16 @@ index 208849e..3bcaef2 100644
 +           tidesdb_writeset_mem_bytes(txn->read_marks) + tidesdb_readset_mem_bytes(txn->readset);
  }
 diff --git a/src/txn/txn.h b/src/txn/txn.h
-index 6f63336..b6261d9 100644
+index 6f63336..e187821 100644
 --- a/src/txn/txn.h
 +++ b/src/txn/txn.h
-@@ -178,6 +178,29 @@ int tdb_txn_get(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t ke
+@@ -178,6 +178,24 @@ int tdb_txn_get(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t ke
  int tdb_txn_get_ttl(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
                      const tidesdb_source_t *sources, int num_sources, int64_t *ttl);
  
 +/**
 + * tdb_txn_get_latest
-+ * read the newest decided version of a key rather than the snapshot's, for a caller that holds its
-+ * own lock on the key; see tidesdb_txn_get_latest. notes nothing. below snapshot isolation it reads
-+ * as tdb_txn_get
-+ * @param seq out, may be NULL; the sequence the value is current as of, for tdb_txn_set_write_base;
-+ * for the transaction's own write, the sequence that write is already validated from; 0 below
-+ * snapshot isolation
++ * see tidesdb_txn_get_latest
 + * @return the same codes as tdb_txn_get
 + */
 +int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
@@ -441,18 +372,18 @@ index 6f63336..b6261d9 100644
 +
 +/**
 + * tdb_txn_set_write_base
-+ * validate writes of a key from base instead of from the snapshot; see tidesdb_txn_set_write_base
++ * see tidesdb_txn_set_write_base
 + * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS when base is above the decided watermark, or
 + * TDB_ERR_MEMORY
 + */
-+int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
-+                           size_t key_size, uint64_t base);
++int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
++                           uint64_t base);
 +
  /**
   * tdb_txn_get_notrack
   * like tdb_txn_get but does not record the read into the conflict footprint; for uniqueness probes
 diff --git a/src/txn/txn_commit.c b/src/txn/txn_commit.c
-index 3bbe5c2..c2f1bd0 100644
+index 3bbe5c2..50fa5f3 100644
 --- a/src/txn/txn_commit.c
 +++ b/src/txn/txn_commit.c
 @@ -389,7 +389,8 @@ static int txn_validate_writes(tdb_txn_t *txn, const tidesdb_source_t *sources,
@@ -460,24 +391,22 @@ index 3bbe5c2..c2f1bd0 100644
              if (!newer && first_committer_wins)
                  rc = txn_probe_newer(sources, num_sources, op.cf_index, op.key, op.key_size,
 -                                     snapshot, below, &newer);
-+                                     txn_write_floor(txn, op.cf_index, op.key, op.key_size),
-+                                     below, &newer);
++                                     txn_write_floor(txn, op.cf_index, op.key, op.key_size), below,
++                                     &newer);
          }
          if (rc != TDB_SUCCESS) return rc;
          if (newer) return TDB_ERR_CONFLICT;
 diff --git a/src/txn/txn_internal.h b/src/txn/txn_internal.h
-index 4605d6b..5dfc6c4 100644
+index 4605d6b..a638a07 100644
 --- a/src/txn/txn_internal.h
 +++ b/src/txn/txn_internal.h
-@@ -78,12 +78,20 @@ struct tdb_txn
+@@ -78,12 +78,17 @@ struct tdb_txn
      uint8_t *xid;
      size_t xid_size;
      tidesdb_writeset_t *writeset;
-+    /* per-key write bases, keyed like the write set, each value the 8-byte sequence a write of that
-+     * key is validated from instead of the snapshot; NULL until the first is noted */
++    /* per-key 8-byte sequences, NULL until first used: the write base of each key, and the first
++     * tdb_txn_get_latest of each key, which caps its base */
 +    tidesdb_writeset_t *bases;
-+    /* the sequence of the first latest read of each key, keyed like the write set; a base noted
-+     * for the key is never above it. NULL until the first latest read */
 +    tidesdb_writeset_t *read_marks;
      tidesdb_readset_t *readset;
      tidesdb_txn_registry_t *registry;
@@ -485,19 +414,18 @@ index 4605d6b..5dfc6c4 100644
      int registry_index;
      char **sp_names;
      int *sp_counts;
-+    /* write-base log lengths each savepoint was taken at, parallel to sp_counts */
-+    int *sp_base_counts;
++    int *sp_base_counts; /* count of bases at each savepoint, parallel to sp_counts */
      int num_sp;
      int sp_cap;
      tdb_txn_state_t state;
-@@ -118,6 +126,19 @@ void txn_leave_registry(tdb_txn_t *txn);
+@@ -118,6 +123,19 @@ void txn_leave_registry(tdb_txn_t *txn);
   */
  int txn_require_active(tdb_txn_t *txn);
  
 +/**
 + * txn_write_floor
-+ * the sequence a write of a key is validated from at first-committer-wins: the snapshot, or the
-+ * key's write base when one was noted above it
++ * the sequence a write of a key is checked from at commit: its write base if above the snapshot,
++ * else the snapshot
 + * @param txn the transaction
 + * @param cf_index the key's family
 + * @param key the key bytes
@@ -511,14 +439,13 @@ index 4605d6b..5dfc6c4 100644
   * txn_key_hash
   * the 64-bit xxh3 hash of a cf-namespaced key, which picks the chain a claim on it hangs from.
 diff --git a/test/txn_api__tests.c b/test/txn_api__tests.c
-index b0db1b2..d04fe7c 100644
+index b0db1b2..e2c9549 100644
 --- a/test/txn_api__tests.c
 +++ b/test/txn_api__tests.c
-@@ -903,6 +903,294 @@ void test_txn_api_wide_commit_never_conflicts_with_itself(void)
+@@ -903,6 +903,270 @@ void test_txn_api_wide_commit_never_conflicts_with_itself(void)
      (void)remove_directory(TXNAPI_DB_DIR);
  }
  
-+/* a transaction at snapshot isolation, open since before the commit of another writer */
 +static tidesdb_txn_t *txnapi_begin_snapshot(tidesdb_t *db)
 +{
 +    tidesdb_txn_t *txn = NULL;
@@ -534,7 +461,6 @@ index b0db1b2..d04fe7c 100644
 +              TDB_SUCCESS);
 +}
 +
-+/* read the latest version of key, expecting want, and return the sequence it is current as of */
 +static uint64_t txnapi_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const char *key,
 +                              const char *want)
 +{
@@ -565,8 +491,6 @@ index b0db1b2..d04fe7c 100644
 +    (void)remove_directory(TXNAPI_DB_DIR);
 +}
 +
-+/* the latest read returns the newest committed version, not the snapshot's, and a write based on it
-+ * commits although the key changed after the snapshot -- where a write without a base conflicts */
 +void test_txn_write_base_lets_a_write_based_on_the_latest_read_commit(void)
 +{
 +    tidesdb_column_family_t *cf = NULL;
@@ -576,8 +500,8 @@ index b0db1b2..d04fe7c 100644
 +    for (int based = 0; based <= 1; based++)
 +    {
 +        tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
-+        txnapi_txn_put(txn, cf, "other", "x"); /* the transaction has written before it locks */
-+        txnapi_put(db, cf, "row", based ? "v3" : "v2"); /* a peer commits after the snapshot */
++        txnapi_txn_put(txn, cf, "other", "x");
++        txnapi_put(db, cf, "row", based ? "v3" : "v2");
 +
 +        uint8_t *value = NULL;
 +        size_t value_size = 0;
@@ -588,7 +512,6 @@ index b0db1b2..d04fe7c 100644
 +
 +        const uint64_t seq = txnapi_latest(txn, cf, "row", based ? "v3" : "v2");
 +        txnapi_txn_put(txn, cf, "row", "mine");
-+        /* the latest read alone excuses nothing: only the base does */
 +        if (based)
 +            ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq),
 +                      TDB_SUCCESS);
@@ -598,7 +521,6 @@ index b0db1b2..d04fe7c 100644
 +    txnapi_done(db);
 +}
 +
-+/* a writer that commits after the base still conflicts, and of two bases the lower is kept */
 +void test_txn_write_base_still_conflicts_with_a_later_commit(void)
 +{
 +    tidesdb_column_family_t *cf = NULL;
@@ -623,8 +545,6 @@ index b0db1b2..d04fe7c 100644
 +    txnapi_done(db);
 +}
 +
-+/* a key written in the same commit as the based key takes its base, as an index entry of a locked
-+ * row does; a key given no base keeps the snapshot check */
 +void test_txn_write_base_covers_a_key_written_beside_the_based_one(void)
 +{
 +    tidesdb_column_family_t *cf = NULL;
@@ -637,7 +557,6 @@ index b0db1b2..d04fe7c 100644
 +        tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
 +        txnapi_txn_put(txn, cf, "other", "x");
 +
-+        /* a peer moves the row and its index entry in one commit */
 +        tidesdb_txn_t *peer = NULL;
 +        ASSERT_EQ(tidesdb_txn_begin(db, &peer), TDB_SUCCESS);
 +        const char *from = based ? "idx-v2" : "idx-v1";
@@ -649,12 +568,10 @@ index b0db1b2..d04fe7c 100644
 +        tidesdb_txn_free(peer);
 +
 +        const uint64_t seq = txnapi_latest(txn, cf, "row", based ? "v3" : "v2");
-+        /* move the row on, as an update of the locked row would */
 +        ASSERT_EQ(tidesdb_txn_delete(txn, cf, (const uint8_t *)to, strlen(to)), TDB_SUCCESS);
 +        txnapi_txn_put(txn, cf, based ? "idx-v4" : "idx-v3", "");
 +        txnapi_txn_put(txn, cf, "row", based ? "v4" : "v3");
-+        ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq),
-+                  TDB_SUCCESS);
++        ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq), TDB_SUCCESS);
 +        if (based)
 +            ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)to, strlen(to), seq),
 +                      TDB_SUCCESS);
@@ -671,8 +588,6 @@ index b0db1b2..d04fe7c 100644
 +    txnapi_done(db);
 +}
 +
-+/* a rollback to a savepoint drops the base of a write it discards, so a later write of the key
-+ * based on the snapshot is checked from the snapshot again */
 +void test_txn_write_base_is_dropped_with_the_write_a_savepoint_discards(void)
 +{
 +    tidesdb_column_family_t *cf = NULL;
@@ -684,7 +599,6 @@ index b0db1b2..d04fe7c 100644
 +    txnapi_put(db, cf, "row", "v2");
 +    txnapi_put(db, cf, "kept", "k2");
 +
-+    /* a based write of "kept" before the savepoint survives the rollback */
 +    const uint64_t kseq = txnapi_latest(txn, cf, "kept", "k2");
 +    txnapi_txn_put(txn, cf, "kept", "mine");
 +    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"kept", 4, kseq), TDB_SUCCESS);
@@ -695,18 +609,15 @@ index b0db1b2..d04fe7c 100644
 +    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq), TDB_SUCCESS);
 +    ASSERT_EQ(tidesdb_txn_rollback_to_savepoint(txn, "sp"), TDB_SUCCESS);
 +
-+    /* the snapshot still says v1; a write from it must not be excused */
 +    txnapi_txn_put(txn, cf, "row", "from-v1");
 +    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
 +    tidesdb_txn_free(txn);
 +
-+    /* a key written without a base before the savepoint does not keep the base of a later write
-+     * the rollback discards: the write that survives was based on the snapshot */
++    /* an unbased write before the savepoint must not keep a base noted after it */
 +    txn = txnapi_begin_snapshot(db);
 +    txnapi_txn_put(txn, cf, "row", "from-snapshot");
 +    ASSERT_EQ(tidesdb_txn_savepoint(txn, "sp"), TDB_SUCCESS);
 +    txnapi_put(db, cf, "row", "v3");
-+    /* a sequence above the peer's commit, from a latest read of another key */
 +    const uint64_t later = txnapi_latest(txn, cf, "kept", "k2");
 +    txnapi_txn_put(txn, cf, "row", "again");
 +    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, later), TDB_SUCCESS);
@@ -714,7 +625,6 @@ index b0db1b2..d04fe7c 100644
 +    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
 +    tidesdb_txn_free(txn);
 +
-+    /* and without the stale write the surviving base still lets "kept" commit */
 +    txn = txnapi_begin_snapshot(db);
 +    txnapi_put(db, cf, "kept", "k3");
 +    const uint64_t k3 = txnapi_latest(txn, cf, "kept", "k3");
@@ -728,9 +638,6 @@ index b0db1b2..d04fe7c 100644
 +    txnapi_done(db);
 +}
 +
-+/* a key deleted after the snapshot reads as absent with a sequence, and a based write of it commits;
-+ * the transaction's own write reads back with the base it already has; below snapshot isolation the
-+ * read is an ordinary one with no sequence */
 +void test_txn_get_latest_on_deleted_key_own_write_and_below_snapshot(void)
 +{
 +    tidesdb_column_family_t *cf = NULL;
@@ -774,8 +681,6 @@ index b0db1b2..d04fe7c 100644
 +    txnapi_done(db);
 +}
 +
-+/* a base asked for from a second latest read is held down to the first: a writer that committed
-+ * between the two ignored the caller's lock, and the caller may have acted on the first read */
 +void test_txn_write_base_is_held_to_the_first_latest_read(void)
 +{
 +    tidesdb_column_family_t *cf = NULL;
@@ -784,16 +689,15 @@ index b0db1b2..d04fe7c 100644
 +
 +    tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
 +    txnapi_txn_put(txn, cf, "other", "x");
-+    txnapi_put(db, cf, "row", "v2"); /* before the first read: seen, so excused */
++    txnapi_put(db, cf, "row", "v2");
 +    (void)txnapi_latest(txn, cf, "row", "v2");
-+    txnapi_put(db, cf, "row", "v3"); /* between the reads: never seen by the first */
++    txnapi_put(db, cf, "row", "v3"); /* ignores the caller's lock */
 +    const uint64_t second = txnapi_latest(txn, cf, "row", "v3");
 +    txnapi_txn_put(txn, cf, "row", "mine");
 +    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, second), TDB_SUCCESS);
 +    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
 +    tidesdb_txn_free(txn);
 +
-+    /* with nothing in between, the second read's base is the first's and the write commits */
 +    txn = txnapi_begin_snapshot(db);
 +    txnapi_txn_put(txn, cf, "other", "y");
 +    txnapi_put(db, cf, "row", "v4");
@@ -809,7 +713,7 @@ index b0db1b2..d04fe7c 100644
  int main(int argc, char **argv)
  {
      INIT_TEST_FILTER(argc, argv);
-@@ -924,6 +1212,12 @@ int main(int argc, char **argv)
+@@ -924,6 +1188,12 @@ int main(int argc, char **argv)
      RUN_TEST(test_txn_api_wide_commit_never_conflicts_with_itself, tests_passed);
      RUN_TEST(test_txn_api_batch_is_atomic_to_readers, tests_passed);
      RUN_TEST(test_txn_api_stats_count_commits_and_conflicts, tests_passed);
