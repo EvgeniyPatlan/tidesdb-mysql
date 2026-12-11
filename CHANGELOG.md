@@ -2,6 +2,59 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.5] — TidesDB 10.2.2 (patched)
+
+**Upgrade if you run with `tidesdb_pessimistic_locking=ON`.** In v0.6.4 and
+earlier, a transaction that had already written lost all its work at `COMMIT`
+when it then updated or deleted, by primary key, a row another connection had
+changed after its snapshot. A drop-in upgrade from v0.6.4: the on-disk format
+is unchanged. The bundled engine now carries one patch.
+
+### Fixed
+
+- **With pessimistic locking, a transaction that had written failed at
+  `COMMIT`** ([#42](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/42)).
+  It got error 1180 (`Lock deadlock; Retry transaction`) whether or not it had
+  waited for the row lock; InnoDB commits it. A locking read by primary key
+  (`SELECT ... FOR UPDATE`, or the lookup of an `UPDATE` or `DELETE`) now reads
+  the latest committed row under the lock, and a write that replaces exactly
+  that row is checked at `COMMIT` only against changes made after the read.
+  Writes built from any other read of the row (a scan or a secondary-index
+  lookup at the snapshot), and writers that ignore the row lock, are still
+  checked against the snapshot and still fail, so no update is lost. Encrypted
+  tables keep the old behaviour.
+
+### Changed
+
+- **The bundled TidesDB v10.2.2 carries a patch**,
+  `docker/patches/tidesdb/0003-txn-get-latest-write-base.patch`. It adds two
+  transaction calls, `tidesdb_txn_get_latest` and
+  `tidesdb_txn_set_write_base`, with engine tests. The plugin needs them, so it
+  no longer builds against an unpatched v10.2.2.
+- **`scripts/package-rpm.sh` applies the engine patches** in
+  `docker/patches/tidesdb/` before building the engine, as the Docker build
+  does.
+- **`SELECT ... FOR UPDATE` with pessimistic locking reads the latest
+  committed row**, as InnoDB does. A plain `SELECT` still reads the snapshot.
+
+### Validation
+
+- Engine suite 69/69, with each new engine test checked to fail with its part
+  of the fix removed. MTR with binlog on and off, plus the ASAN job, all pass.
+  New test `tidesdb_pessimistic_current_read` covers writes after waiting and
+  without waiting, `autocommit=0`, `FOR UPDATE` then `UPDATE`, secondary and
+  `UNIQUE` indexes, `DELETE`, and the cases that must still conflict: a
+  writer that ignores the lock, a stale secondary-index write and an `INSERT`
+  of a key seen only by a locking read.
+
+### Known issues
+
+- **Still a conflict rather than a wait:** an `INSERT` of a primary key another
+  transaction inserted after the snapshot, and writes through a secondary
+  index or a scan, which take no row lock.
+- **An open-file budget below the SSTable count** makes reads and index builds
+  wait and time out. See KNOWN-ISSUES.md.
+
 ## [0.6.4] — TidesDB 10.2.2
 
 **Upgrade if you run large writes inside transactions.** In v0.6.3 and
