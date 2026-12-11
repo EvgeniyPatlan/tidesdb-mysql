@@ -1868,7 +1868,8 @@ static tidesdb_isolation_level_t resolve_effective_isolation(THD *thd,
        updates (#24). On TidesDB 10.1+ SNAPSHOT claims exact keys, so it no
        longer reports the false conflicts this mapping was first added for;
        after each row lock, tdb_refresh_after_row_lock gives a transaction
-       that has not written yet a fresh snapshot. */
+       that has not written yet a fresh snapshot, and a transaction that has
+       reads the locked row with a locking read (see load_row_base). */
     if (srv_pessimistic_locking)
         return TDB_ISOLATION_READ_COMMITTED;
 
@@ -6119,14 +6120,31 @@ void ha_tidesdb::deserialize_row(uchar *buf, std::string &row)
   Sets current_pk + last_row.  Returns 0, HA_ERR_KEY_NOT_FOUND,
   or HA_ERR_LOCK_DEADLOCK (on TDB_ERR_CONFLICT).
 */
-int ha_tidesdb::fetch_row_by_pk(tidesdb_txn_t *txn, const uchar *pk, uint pk_len, uchar *buf)
+int ha_tidesdb::fetch_row_by_pk(tidesdb_txn_t *txn, const uchar *pk, uint pk_len, uchar *buf,
+                                bool for_update)
 {
     uchar dk[DATA_KEY_BUF_LEN];
     uint dk_len = build_data_key(pk, pk_len, dk);
 
     uint8_t *value = NULL;
     size_t value_size = 0;
-    int rc = tdb_txn_get_r(txn, share->cf, dk, dk_len, &value, &value_size);
+    uint64_t seq = 0;
+    int rc = for_update
+                 ? tdb_txn_get_latest_r(txn, share->cf, dk, dk_len, &value, &value_size, &seq)
+                 : tdb_txn_get_r(txn, share->cf, dk, dk_len, &value, &value_size);
+    if (for_update)
+    {
+        /* Encrypted rows re-encrypt with a fresh IV, so load_row_base could
+           never match them; they keep the snapshot check. */
+        lock_read_seq_ = 0;
+        if (rc == TDB_SUCCESS && seq && !encrypted_)
+        {
+            memcpy(lock_read_pk_, pk, pk_len);
+            lock_read_pk_len_ = pk_len;
+            lock_read_row_.assign((const char *)value, value_size);
+            lock_read_seq_ = seq;
+        }
+    }
     if (rc == TDB_ERR_NOT_FOUND) return HA_ERR_KEY_NOT_FOUND;
     if (rc != TDB_SUCCESS) return tdb_rc_to_ha(rc, "fetch_row_by_pk");
 
@@ -6932,6 +6950,7 @@ int ha_tidesdb::index_read_map(uchar *buf, const uchar *key, key_part_map keypar
                    participate so they block on locks held by multi-statement
                    transactions -- otherwise an autocommit UPDATE silently
                    bypasses a FOR UPDATE lock and causes commit conflicts. */
+                bool locked = false;
                 if (unlikely(srv_pessimistic_locking) && stmt_has_write_lock_)
                 {
                     tidesdb_trx_t *trx = cached_trx_;
@@ -6942,12 +6961,15 @@ int ha_tidesdb::index_read_map(uchar *buf, const uchar *key, key_part_map keypar
                             row_lock_acquire(trx, comp_key, comp_len, cached_thd_, &acquired);
                         if (!lrc && acquired) lrc = tdb_refresh_after_row_lock(trx);
                         if (lrc) DBUG_RETURN(lrc);
+                        locked = true;
                     }
                 }
 
                 /* Full PK match, point lookup only, no iterator needed.
-                   If index_next is called later, ensure_scan_iter will create it. */
-                int ret = fetch_row_by_pk(scan_txn, comp_key, comp_len, buf);
+                   If index_next is called later, ensure_scan_iter will create it.
+                   Under the row lock this is a locking read, as in InnoDB: the
+                   newest committed row (see load_row_base). */
+                int ret = fetch_row_by_pk(scan_txn, comp_key, comp_len, buf, locked);
                 if (ret == 0) idx_pk_exact_done_ = true;
                 DBUG_RETURN(ret);
             }
@@ -7607,6 +7629,49 @@ int ha_tidesdb::update_check_unique(const uchar *old_data, const uchar *new_data
     return 0;
 }
 
+/* With tidesdb_pessimistic_locking=ON a write must not fail at COMMIT just
+   because another transaction changed the row after this one's snapshot:
+   InnoDB reads the latest row under the lock and writes from it. A
+   transaction that has not written yet is restarted for a fresh snapshot
+   (tdb_refresh_after_row_lock); one that has cannot be, so its read under the
+   lock is a locking read instead (fetch_row_by_pk with for_update), and the
+   engine is told what the write is based on (tidesdb_txn_set_write_base):
+   the row as of the locking read. A commit to the row after that read still
+   conflicts.
+
+   The base is given only when the write really is based on that read. A
+   statement can reach update_row or delete_row with the row from some other
+   read -- a scan or a secondary-index lookup, which read the snapshot -- and
+   a base there would let it overwrite a commit it never saw. So
+   load_row_base compares the row being replaced, re-serialized, with the
+   bytes the locking read returned, and gives the base only if they are the
+   same. Equal bytes mean the write is based on the row as it stood at the
+   locking read, whichever read produced them.
+
+   base_row_write hands the base to each key written for the row after the
+   write succeeds: its data key and the secondary-index entries keyed by its
+   own primary key, which every writer commits together with the data key, so
+   a version of an entry at or below the base came with a version of the row
+   the locking read already saw. A new primary key and the bare UNIQUE value
+   claims keep the snapshot check. A failure to note a base only costs a
+   conflict the base would have avoided, so it is not reported. */
+void ha_tidesdb::load_row_base(const uchar *pk, uint pk_len, const uchar *record)
+{
+    row_write_base_ = 0;
+    if (likely(!srv_pessimistic_locking) || lock_read_seq_ == 0 || lock_read_pk_len_ != pk_len ||
+        memcmp(lock_read_pk_, pk, pk_len) != 0)
+        return;
+    const std::string &row = serialize_row(record);
+    if (row == lock_read_row_) row_write_base_ = lock_read_seq_;
+}
+
+void ha_tidesdb::base_row_write(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uchar *key,
+                                uint key_len)
+{
+    if (likely(row_write_base_ == 0)) return;
+    (void)tidesdb_txn_set_write_base(txn, cf, key, key_len, row_write_base_);
+}
+
 int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
 {
     DBUG_ENTER("ha_tidesdb::update_row");
@@ -7663,6 +7728,9 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
         memcpy(new_pk, old_pk, old_pk_len);
         new_pk_len = old_pk_len;
     }
+
+    /* Before new_row: serialize_row reuses one buffer. */
+    load_row_base(old_pk, old_pk_len, old_data);
 
     const std::string &new_row = serialize_row(new_data);
     if (share->encrypted && new_row.empty())
@@ -7732,6 +7800,7 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
         rc = tidesdb_txn_delete_cf(txn, share->cf, old_dk, old_dk_len,
                                    cached_single_delete_primary_);
         if (rc != TDB_SUCCESS) goto err;
+        base_row_write(txn, share->cf, old_dk, old_dk_len);
     }
 
     {
@@ -7739,6 +7808,7 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
         uint new_dk_len = build_data_key(new_pk, new_pk_len, new_dk);
         rc = tidesdb_txn_put(txn, share->cf, new_dk, new_dk_len, row_ptr, row_len, row_ttl);
         if (rc != TDB_SUCCESS) goto err;
+        if (!pk_changed) base_row_write(txn, share->cf, new_dk, new_dk_len);
     }
 
     /* We update secondary indexes in a single consolidated dispatch loop.
@@ -7823,7 +7893,9 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
                         uchar fk[FTS_KEY_BUF_LEN];
                         uint fk_len =
                             fts_build_key(term.data(), (uint)term.size(), old_pk, old_pk_len, fk);
-                        tidesdb_txn_delete_cf(txn, share->idx_cfs[i], fk, fk_len, true);
+                        if (tidesdb_txn_delete_cf(txn, share->idx_cfs[i], fk, fk_len, true) ==
+                            TDB_SUCCESS)
+                            base_row_write(txn, share->idx_cfs[i], fk, fk_len);
                     }
                     for (auto &[term, tf] : new_tf)
                     {
@@ -7851,7 +7923,9 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
                         uchar fk[FTS_KEY_BUF_LEN];
                         uint fk_len =
                             fts_build_key(term.data(), (uint)term.size(), old_pk, old_pk_len, fk);
-                        tidesdb_txn_delete_cf(txn, share->idx_cfs[i], fk, fk_len, true);
+                        if (tidesdb_txn_delete_cf(txn, share->idx_cfs[i], fk, fk_len, true) ==
+                            TDB_SUCCESS)
+                            base_row_write(txn, share->idx_cfs[i], fk, fk_len);
                     }
 
                     for (auto &[term, new_cnt] : new_tf)
@@ -7875,6 +7949,7 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
                         rc = tidesdb_txn_put(txn, share->idx_cfs[i], fk, fk_len, fv, FTS_VALUE_LEN,
                                              row_ttl);
                         if (rc != TDB_SUCCESS) goto err;
+                        if (!pk_changed) base_row_write(txn, share->idx_cfs[i], fk, fk_len);
                     }
                 }
 
@@ -7907,7 +7982,9 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
                         uint sk_len = spatial_build_key((xmn + xmx) / MBR_CENTROID_DIV,
                                                         (ymn + ymx) / MBR_CENTROID_DIV, old_pk,
                                                         old_pk_len, sk);
-                        tidesdb_txn_delete_cf(txn, share->idx_cfs[i], sk, sk_len, true);
+                        if (tidesdb_txn_delete_cf(txn, share->idx_cfs[i], sk, sk_len, true) ==
+                            TDB_SUCCESS)
+                            base_row_write(txn, share->idx_cfs[i], sk, sk_len);
                     }
                 }
 
@@ -7931,6 +8008,7 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
                         rc = tidesdb_txn_put(txn, share->idx_cfs[i], sk, sk_len, sv,
                                              SPATIAL_MBR_VALUE_LEN, row_ttl);
                         if (rc != TDB_SUCCESS) goto err;
+                        if (!pk_changed) base_row_write(txn, share->idx_cfs[i], sk, sk_len);
                     }
                 }
             }
@@ -7975,9 +8053,11 @@ int ha_tidesdb::update_row(const uchar *old_data, uchar *new_data)
 
                 rc = tidesdb_txn_delete_cf(txn, share->idx_cfs[i], old_ik, old_ik_len, true);
                 if (rc != TDB_SUCCESS) goto err;
+                base_row_write(txn, share->idx_cfs[i], old_ik, old_ik_len);
                 rc = tidesdb_txn_put(txn, share->idx_cfs[i], new_ik, new_ik_len, &tdb_empty_val,
                                      sizeof(tdb_empty_val), row_ttl);
                 if (rc != TDB_SUCCESS) goto err;
+                if (!pk_changed) base_row_write(txn, share->idx_cfs[i], new_ik, new_ik_len);
                 if (ki->flags & HA_NOSAME) note_index_write(i);
             }
         }
@@ -8061,6 +8141,8 @@ int ha_tidesdb::delete_row(const uchar *buf)
         }
     }
 
+    load_row_base(current_pk_buf_, current_pk_len_, buf);
+
     /* We delete data row */
     uchar dk[DATA_KEY_BUF_LEN];
     uint dk_len = build_data_key(current_pk_buf_, current_pk_len_, dk);
@@ -8109,6 +8191,7 @@ int ha_tidesdb::delete_row(const uchar *buf)
         tmp_restore_column_map(table->read_set, old_map);
         DBUG_RETURN(tdb_rc_to_ha(rc, "delete_row"));
     }
+    base_row_write(txn, share->cf, dk, dk_len);
 
     /* We delete secondary index entries in a single consolidated dispatch loop.
        Regular, FTS, and spatial indexes are handled inline. */
@@ -8152,7 +8235,9 @@ int ha_tidesdb::delete_row(const uchar *buf)
                     uchar fk[FTS_KEY_BUF_LEN];
                     uint fk_len = fts_build_key(term.data(), (uint)term.size(), current_pk_buf_,
                                                 current_pk_len_, fk);
-                    tidesdb_txn_delete_cf(txn, share->idx_cfs[i], fk, fk_len, true);
+                    if (tidesdb_txn_delete_cf(txn, share->idx_cfs[i], fk, fk_len, true) ==
+                        TDB_SUCCESS)
+                        base_row_write(txn, share->idx_cfs[i], fk, fk_len);
                 }
 
                 fts_update_meta(share, txn, share->cf, i, FTS_DOC_DELTA_DEL, -(int64_t)word_count);
@@ -8175,7 +8260,9 @@ int ha_tidesdb::delete_row(const uchar *buf)
                     double cy = (ymin + ymax) / MBR_CENTROID_DIV;
                     uchar sk[SPATIAL_HILBERT_KEY_LEN + MAX_KEY_LENGTH];
                     uint sk_len = spatial_build_key(cx, cy, current_pk_buf_, current_pk_len_, sk);
-                    tidesdb_txn_delete_cf(txn, share->idx_cfs[i], sk, sk_len, true);
+                    if (tidesdb_txn_delete_cf(txn, share->idx_cfs[i], sk, sk_len, true) ==
+                        TDB_SUCCESS)
+                        base_row_write(txn, share->idx_cfs[i], sk, sk_len);
                 }
             }
             else
@@ -8183,6 +8270,7 @@ int ha_tidesdb::delete_row(const uchar *buf)
                 uchar ik[SEC_IDX_KEY_BUF_LEN];
                 uint ik_len = sec_idx_key(i, buf, ik);
                 rc = tidesdb_txn_delete_cf(txn, share->idx_cfs[i], ik, ik_len, true);
+                if (rc == TDB_SUCCESS) base_row_write(txn, share->idx_cfs[i], ik, ik_len);
                 if (rc != TDB_SUCCESS)
                 {
                     tmp_restore_column_map(table->read_set, old_map);
@@ -10223,7 +10311,8 @@ int ha_tidesdb::extra(enum ha_extra_function operation)
    fresh snapshot, so a locking write sees the latest committed row as in
    InnoDB instead of failing at commit. It runs only when the lock is newly
    taken: a lock the transaction already held kept the row from changing.
-   Once the transaction holds writes, the conflict check decides. */
+   Once the transaction holds writes it cannot restart; its read under the
+   lock is then a locking read instead (see load_row_base). */
 void ha_tidesdb::stmt_repoint(tidesdb_trx_t *trx, tidesdb_txn_t *from, tidesdb_txn_t *to)
 {
     for (ha_tidesdb *h = trx->stmt_handlers; h; h = h->stmt_next_)

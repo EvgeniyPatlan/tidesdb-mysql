@@ -106,6 +106,7 @@ static inline int tdb_retry_transient(Fn &&fn)
     }
 
 TDB_DEFINE_READ_RETRY(tdb_txn_get_r, tidesdb_txn_get)
+TDB_DEFINE_READ_RETRY(tdb_txn_get_latest_r, tidesdb_txn_get_latest)
 TDB_DEFINE_READ_RETRY(tdb_iter_new_r, tidesdb_iter_new)
 TDB_DEFINE_READ_RETRY(tdb_iter_next_r, tidesdb_iter_next)
 TDB_DEFINE_READ_RETRY(tdb_iter_prev_r, tidesdb_iter_prev)
