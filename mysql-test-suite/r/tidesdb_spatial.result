@@ -86,6 +86,28 @@ id
 1
 2
 #
+# TEST 7: SRID 0 column, so the optimizer uses the spatial index.
+# Debug builds asserted that the scan was not ROR.
+#
+CREATE TABLE pts0 (id INT PRIMARY KEY, g GEOMETRY NOT NULL SRID 0,
+SPATIAL INDEX(g)) ENGINE=TidesDB;
+INSERT INTO pts0 VALUES (1, ST_GeomFromText('POINT(10 20)')),
+(2, ST_GeomFromText('POINT(30 40)')),
+(3, ST_GeomFromText('POINT(50 60)'));
+SELECT id FROM pts0
+WHERE MBRContains(ST_GeomFromText('POLYGON((5 15, 35 15, 35 45, 5 45, 5 15))'), g)
+ORDER BY id;
+id
+1
+2
+SELECT id FROM pts0 FORCE INDEX (g)
+WHERE MBRWithin(g, ST_GeomFromText('POLYGON((25 35, 55 35, 55 65, 25 65, 25 35))'))
+ORDER BY id;
+id
+2
+3
+DROP TABLE pts0;
+#
 # Cleanup
 #
 DROP TABLE pts;

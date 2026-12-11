@@ -9758,9 +9758,10 @@ ulong ha_tidesdb::index_flags(uint idx, uint part, bool all_parts) const
         table_share->key_info[idx].algorithm == HA_KEY_ALG_FULLTEXT)
         return 0;
 
-    /* SPATIAL indexes support MBR range scans and forward iteration */
+    /* SPATIAL indexes support MBR range scans and forward iteration; rows do
+       not come back in PK order, which the range optimizer asserts on. */
     if (table_share && idx < table_share->keys && is_spatial_index(&table_share->key_info[idx]))
-        return HA_READ_NEXT | HA_READ_RANGE;
+        return HA_READ_NEXT | HA_READ_RANGE | HA_KEY_SCAN_NOT_ROR;
 
     ulong flags =
         HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE | HA_DO_INDEX_COND_PUSHDOWN;
