@@ -5,8 +5,8 @@ that affect `tidesdb-mysql` users.
 
 ## Current: bundled on TidesDB v10.2.2 — one patch carried, no issues open
 
-The engine is pinned to **TidesDB v10.2.2**. As of release **v0.6.4** it was
-unpatched; since then we carry one patch,
+The engine is pinned to **TidesDB v10.2.2**. Up to release **v0.6.4** it was
+unpatched; since **v0.6.5** we carry one patch,
 `0003-txn-get-latest-write-base.patch`, for the fix below. The v0.5.0 patch
 and the bulk-loader issue below are both resolved by the engine's move from a
 fingerprint reservation table to exact per-key claims in v10.1.0. Their
@@ -17,10 +17,11 @@ No issue is open.
 Setting `tidesdb_max_open_sstables` below the live SSTable count is a
 **limitation**, not a stall any more; see the section on the open-file budget.
 
-### FIXED after v0.6.4: with pessimistic locking, a transaction that had written failed at COMMIT
+### FIXED in v0.6.5: with pessimistic locking, a transaction that had written failed at COMMIT
 
-**Severity:** medium. **Status:** fixed after v0.6.4; needs the engine patch
-`docker/patches/tidesdb/0003-txn-get-latest-write-base.patch`.
+**Severity:** medium. **Status:** fixed in v0.6.5
+([#42](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/42)); needs the
+engine patch `docker/patches/tidesdb/0003-txn-get-latest-write-base.patch`.
 
 With `tidesdb_pessimistic_locking=ON`, a transaction that had already written
 and then updated or deleted a row by primary key failed at `COMMIT` with error
@@ -156,7 +157,7 @@ wins. What that changes for clients:
 - **`tidesdb_pessimistic_locking=ON`.** An update that finds its row by
   primary key waits for the row lock, then reads the committed row and
   succeeds, as on InnoDB. Since v0.6.2 that holds whether or not it had to
-  wait for the lock, and since the fix after v0.6.4 also when the transaction
+  wait for the lock, and since v0.6.5 also when the transaction
   has already written. Writes through a secondary index or a scan can still
   return a conflict error.
 
