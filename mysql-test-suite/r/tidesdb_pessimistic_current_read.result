@@ -99,6 +99,39 @@ left_in_kv
 SELECT COUNT(*) AS left_in_uw FROM s FORCE INDEX (uw) WHERE w = 120;
 left_in_uw
 0
+# ---- FULLTEXT and SPATIAL indexes: the peer moved the entries ----
+CREATE TABLE f (id INT PRIMARY KEY, n INT, body TEXT, FULLTEXT KEY ft (body))
+ENGINE=TIDESDB;
+INSERT INTO f VALUES (1, 0, 'alpha'), (2, 0, 'omega');
+CREATE TABLE g (id INT PRIMARY KEY, n INT, loc GEOMETRY NOT NULL SRID 0,
+SPATIAL INDEX (loc)) ENGINE=TIDESDB;
+INSERT INTO g VALUES (1, 0, ST_GeomFromText('POINT(1 1)')),
+(2, 0, ST_GeomFromText('POINT(50 50)'));
+BEGIN;
+UPDATE f SET n = n + 1 WHERE id = 2;
+UPDATE f SET body = 'beta' WHERE id = 1;
+UPDATE f SET body = 'gamma' WHERE id = 1;
+COMMIT;
+SELECT id, body FROM f WHERE MATCH(body) AGAINST('gamma');
+id	body
+1	gamma
+SELECT COUNT(*) AS stale_ft FROM f WHERE MATCH(body) AGAINST('alpha beta');
+stale_ft
+0
+BEGIN;
+UPDATE g SET n = n + 1 WHERE id = 2;
+UPDATE g SET loc = ST_GeomFromText('POINT(10 10)') WHERE id = 1;
+UPDATE g SET loc = ST_GeomFromText('POINT(20 20)') WHERE id = 1;
+COMMIT;
+SELECT id, ST_AsText(loc) FROM g
+WHERE MBRContains(ST_GeomFromText('POLYGON((15 15,25 15,25 25,15 25,15 15))'), loc);
+id	ST_AsText(loc)
+1	POINT(20 20)
+SELECT COUNT(*) AS stale_sp FROM g
+WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0))'), loc);
+stale_sp
+0
+DROP TABLE f, g;
 # ---- a writer that skips the row lock still conflicts ----
 UPDATE t SET v = 0;
 BEGIN;
