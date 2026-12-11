@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.6] — TidesDB 10.2.2 (patched)
+
+A small fix for spatial indexes. A drop-in upgrade from v0.6.5: the on-disk
+format and the bundled engine are unchanged.
+
+### Fixed
+
+- **Spatial indexes were reported as returning rows in primary-key order**
+  ([#46](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/46)). The
+  plugin did not set `HA_KEY_SCAN_NOT_ROR` for a `SPATIAL` index, as InnoDB
+  does. A debug server aborted on any range query that used a spatial index
+  (assertion `!*seq->is_ror_scan`). A release build did not abort, but the
+  optimizer could plan with a spatial scan treated as row-ordered. MySQL only
+  uses a spatial index on a column with an SRID, such as `GEOMETRY NOT NULL
+  SRID 0`, so columns without one were not affected.
+
+### Changed
+
+- Shorter comments in the plugin code and the engine patch
+  `0003-txn-get-latest-write-base.patch`. The patch also drops two one-line
+  helpers. No change in behaviour.
+
+### Validation
+
+- MTR with binlog on and off, plus the debug ASAN job, all pass.
+  `tidesdb_spatial` has a new case on an `SRID 0` column. FULLTEXT and
+  spatial cases were added to `tidesdb_pessimistic_current_read`.
+
 ## [0.6.5] — TidesDB 10.2.2 (patched)
 
 **Upgrade if you run with `tidesdb_pessimistic_locking=ON`.** In v0.6.4 and
