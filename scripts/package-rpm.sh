@@ -80,12 +80,12 @@ docker run --rm --user "$(id -u):$(id -g)" \
     tidesdb-builder-rpm \
     bash -e -c '
 set -e
-echo "[builder] cloning + compiling against MySQL 9.7.0 + TidesDB v10.2.2"
+echo "[builder] cloning + compiling against MySQL 9.7.0 + TidesDB v10.3.0"
 mkdir -p /tmp/build
 cd /tmp/build
 git clone --depth=1 --branch mysql-9.7.0 \
     https://github.com/mysql/mysql-server.git mysql-server >/dev/null
-git clone --depth=1 --branch v10.2.2 \
+git clone --depth=1 --branch v10.3.0 \
     https://github.com/tidesdb/tidesdb.git tidesdb >/dev/null
 
 # TidesDB static archive, with the same local patches as the Docker images
