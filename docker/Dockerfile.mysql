@@ -57,7 +57,7 @@ FROM oraclelinux:9 AS builder
 # Pin sources for reproducibility; bump when the engine is known-compatible.
 ARG MYSQL_VERSION
 ARG MYSQL_TAG=mysql-${MYSQL_VERSION}
-ARG TIDESDB_TAG=v10.2.2
+ARG TIDESDB_TAG=v10.3.0
 
 # v0.4.1: build the plugin with -DTIDESDB_PERF=1 to compile in the
 # layer-by-layer perf instrumentation. Default OFF; pass --build-arg
@@ -95,8 +95,12 @@ RUN git clone --depth=1 --branch ${MYSQL_TAG} \
 
 # 2) Clone TidesDB and build the static archive (PIC so it can link into a .so).
 #
-#    We ship the engine source UNPATCHED as of v10.2.2 -- every fix we used to
+#    We ship the engine source UNPATCHED as of v10.3.0 -- every fix we used to
 #    carry is now upstream:
+#      * 0003-txn-get-latest-write-base.patch (tidesdb_txn_get_latest and
+#        tidesdb_txn_set_write_base, used by tidesdb_pessimistic_locking=ON,
+#        #42) -- carried against v10.2.2, merged as TidesDB PR #711 with
+#        review fixes and released in v10.3.0.
 #      * 0001-walfix.patch (four durability bugs we carried against v9.2.0:
 #        inverted convert_sync_mode, raw sync_mode at WAL opens, unconditional
 #        WAL truncate before recovery, SSTable-cursor block_size caching that
@@ -115,10 +119,6 @@ RUN git clone --depth=1 --branch ${TIDESDB_TAG} \
         https://github.com/tidesdb/tidesdb.git tidesdb
 
 # Apply local patches against the engine source.
-#
-# Carried against v10.2.2:
-#   * 0003-txn-get-latest-write-base.patch -- needed by the plugin for
-#     tidesdb_pessimistic_locking=ON (#42). Drop once upstream has it.
 #
 # Kept but not applied (the loop matches *.patch, not *.disabled):
 #   * 0001-reservation-retirement-floor.patch.disabled -- carried against
