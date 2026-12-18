@@ -3,14 +3,14 @@
 This document tracks defects we've confirmed in the bundled TidesDB engine
 that affect `tidesdb-mysql` users.
 
-## Current: bundled on TidesDB v10.2.2 — one patch carried, no issues open
+## Current: bundled on TidesDB v10.3.0 — unpatched, no issues open
 
-The engine is pinned to **TidesDB v10.2.2**. Up to release **v0.6.4** it was
-unpatched; since **v0.6.5** we carry one patch,
-`0003-txn-get-latest-write-base.patch`, for the fix below. The v0.5.0 patch
-and the bulk-loader issue below are both resolved by the engine's move from a
-fingerprint reservation table to exact per-key claims in v10.1.0. Their
-write-ups are kept as a record.
+The engine is pinned to **TidesDB v10.3.0** and ships unpatched as of release
+**v0.6.7**. Releases v0.6.5 and v0.6.6 carried one patch,
+`0003-txn-get-latest-write-base.patch`, for the fix below; v10.3.0 includes it
+upstream. The v0.5.0 patch and the bulk-loader issue below are both resolved
+by the engine's move from a fingerprint reservation table to exact per-key
+claims in v10.1.0. Their write-ups are kept as a record.
 
 No issue is open.
 
@@ -20,8 +20,10 @@ Setting `tidesdb_max_open_sstables` below the live SSTable count is a
 ### FIXED in v0.6.5: with pessimistic locking, a transaction that had written failed at COMMIT
 
 **Severity:** medium. **Status:** fixed in v0.6.5
-([#42](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/42)); needs the
-engine patch `docker/patches/tidesdb/0003-txn-get-latest-write-base.patch`.
+([#42](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/42)). v0.6.5 and
+v0.6.6 carried the engine patch `0003-txn-get-latest-write-base.patch`; from
+v0.6.7 the engine calls come from TidesDB v10.3.0
+([tidesdb/tidesdb#711](https://github.com/tidesdb/tidesdb/pull/711)).
 
 With `tidesdb_pessimistic_locking=ON`, a transaction that had already written
 and then updated or deleted a row by primary key failed at `COMMIT` with error

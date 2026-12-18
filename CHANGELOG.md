@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.7] — TidesDB 10.3.0
+
+The bundled engine moves to TidesDB v10.3.0 and ships unpatched again. A
+drop-in upgrade from v0.6.6: TidesDB v10.3.0 has no on-disk format change, and
+the plugin code is unchanged.
+
+### Changed
+
+- **TidesDB v10.2.2 → v10.3.0**
+  ([#48](https://github.com/EvgeniyPatlan/tidesdb-mysql/issues/48),
+  [#49](https://github.com/EvgeniyPatlan/tidesdb-mysql/pull/49)). v10.3.0
+  ships `tidesdb_txn_get_latest` and `tidesdb_txn_set_write_base`
+  ([tidesdb/tidesdb#711](https://github.com/tidesdb/tidesdb/pull/711)), which
+  `tidesdb_pessimistic_locking=ON` uses since v0.6.5. The carried patch
+  `0003-txn-get-latest-write-base.patch` is dropped; the upstream version
+  also includes the fixes from its review.
+- From the engine release: a corrupt entry in the middle of the manifest is no
+  longer taken for a torn tail, which could delete live SSTables; compaction
+  no longer drops range deletes; value-log reclaim no longer removes segments
+  a new flush references; more checks against malformed files. Upstream
+  measured scans 56-60% faster and point reads 3-9% faster than v10.2.2. See
+  the [v10.3.0 release notes](https://github.com/tidesdb/tidesdb/releases/tag/v10.3.0).
+
+### Validation
+
+- MTR with binlog on and off, plus the debug ASAN job, all pass on v10.3.0.
+- The #42 cases with `tidesdb_pessimistic_locking=ON` (a transaction that has
+  written updates a row another connection changed, with and without waiting
+  for its lock) commit with the expected rows.
+
 ## [0.6.6] — TidesDB 10.2.2 (patched)
 
 A small fix for spatial indexes. A drop-in upgrade from v0.6.5: the on-disk
