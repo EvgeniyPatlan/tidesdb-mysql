@@ -47,7 +47,7 @@ log() { echo "[$(TS_FMT)] [suite] $*"; }
 skipped() { case ",$SKIP," in *,$1,*) return 0;; *) return 1;; esac; }
 
 cleanup_containers() { docker ps -aq --filter "name=hdb-\|hdbh-\|rec-" \
-                       | xargs -r docker rm -f >/dev/null 2>&1; }
+                       | xargs -r docker rm -fv >/dev/null 2>&1; }
 
 trap 'cleanup_containers; log "trap cleanup"' EXIT
 

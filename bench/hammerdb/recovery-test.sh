@@ -45,7 +45,7 @@ OUT="$BENCH/results/recovery-$TS"; mkdir -p "$OUT"
 NET="recnet-$$"; DB="rec-db-$$"; CLI="rec-cli-$$"
 VOL="rec-vol-$$"
 
-cleanup(){ docker rm -f "$DB" "$CLI" >/dev/null 2>&1 || true
+cleanup(){ docker rm -fv "$DB" "$CLI" >/dev/null 2>&1 || true
            docker network rm "$NET" >/dev/null 2>&1 || true
            docker volume rm "$VOL" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -124,7 +124,7 @@ cat "$OUT/pre_kill_district.txt" | sed 's/^/[rec]   pre-kill /' | head -10
 echo "[rec] === STAGE 5: hard kill (SIGKILL) -- only WAL can save us ==="
 docker kill -s KILL "$DB" >/dev/null 2>&1
 sleep 2
-docker rm -f "$DB" >/dev/null 2>&1 || true
+docker rm -fv "$DB" >/dev/null 2>&1 || true
 
 echo "[rec] === STAGE 6: restart on SAME volume -- verify WAL recovery ==="
 start_db
@@ -184,7 +184,7 @@ if [ $RECOVERED = 1 ]; then
   docker cp /tmp/rec_check.tcl "$CLI-chk":/opt/hammerdb/check.tcl
   docker exec "$CLI-chk" sh -c 'cd /opt/hammerdb && ./hammerdbcli auto check.tcl' \
     > "$OUT/check.log" 2>&1
-  docker rm -f "$CLI-chk" >/dev/null 2>&1 || true
+  docker rm -fv "$CLI-chk" >/dev/null 2>&1 || true
   # PASS, FAIL (a condition does not hold) or ERROR (the check did not get to
   # the data: connection, login or HammerDB problem -- not a data verdict).
   if grep -qa 'Schema has been checked successfully' "$OUT/check.log" && \

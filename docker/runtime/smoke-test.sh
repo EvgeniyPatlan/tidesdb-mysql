@@ -14,7 +14,7 @@ PASSWORD="${PASSWORD:-smoketest}"
 echo "[smoke] using image $IMAGE"
 
 cleanup () {
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

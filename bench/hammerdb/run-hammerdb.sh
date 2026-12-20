@@ -34,7 +34,7 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="$BENCH/results/hammerdb-$TS"; mkdir -p "$OUT"
 NET="hdbnet-$$"; DB="hdb-db-$$"; CLI="hdb-cli-$$"
 
-cleanup(){ docker rm -f "$CLI" >/dev/null 2>&1 || true
+cleanup(){ docker rm -fv "$CLI" >/dev/null 2>&1 || true
            # Save the server's own log before the container goes. When a run
            # ends with "Lost connection to MySQL server", this is the only
            # place the reason exists -- and discarding it meant a crash under
@@ -50,7 +50,7 @@ cleanup(){ docker rm -f "$CLI" >/dev/null 2>&1 || true
              echo "[hdb]   docker exec -i $DB mysql -uroot   then: USE tpcc; ..." >&2
              return 0
            fi
-           docker rm -f "$DB" >/dev/null 2>&1 || true
+           docker rm -fv "$DB" >/dev/null 2>&1 || true
            docker network rm "$NET" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 

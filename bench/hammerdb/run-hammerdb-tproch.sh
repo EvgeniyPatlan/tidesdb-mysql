@@ -31,12 +31,12 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="$BENCH/results/hammerdb-tproch-$TS"; mkdir -p "$OUT"
 NET="hdbhnet-$$"; DB="hdbh-db-$$"; CLI="hdbh-cli-$$"
 
-cleanup(){ docker rm -f "$CLI" >/dev/null 2>&1 || true
+cleanup(){ docker rm -fv "$CLI" >/dev/null 2>&1 || true
            if [ "${KEEP_DB:-0}" = 1 ]; then
              echo "[hdbh] KEEP_DB=1 -- leaving '$DB' (net '$NET') up" >&2
              return 0
            fi
-           docker rm -f "$DB" >/dev/null 2>&1 || true
+           docker rm -fv "$DB" >/dev/null 2>&1 || true
            docker network rm "$NET" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
