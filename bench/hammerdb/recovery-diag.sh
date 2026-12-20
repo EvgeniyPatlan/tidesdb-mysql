@@ -39,7 +39,7 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="$BENCH/results/recovery-diag-$TS"; mkdir -p "$OUT"
 NET="diag-net-$$"; DB="diag-db-$$"; CLI="diag-cli-$$"; VOL="diag-vol-$$"
 
-cleanup(){ docker rm -f "$DB" "$CLI" >/dev/null 2>&1 || true
+cleanup(){ docker rm -fv "$DB" "$CLI" >/dev/null 2>&1 || true
            docker network rm "$NET" >/dev/null 2>&1 || true
            docker volume rm "$VOL" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -134,7 +134,7 @@ echo "[diag] === STAGE 3: SIGKILL ==="
 # Capture pre-kill docker logs (stderr) -- this is where the engine's
 # fprintf instrumentation ([sstinstr], [walinstr]) ends up.
 docker logs "$DB" > "$OUT/docker.pre_kill.stdout" 2> "$OUT/docker.pre_kill.stderr"
-docker kill -s KILL "$DB" >/dev/null && sleep 2 && docker rm -f "$DB" >/dev/null
+docker kill -s KILL "$DB" >/dev/null && sleep 2 && docker rm -fv "$DB" >/dev/null
 
 # ---- STAGE 4: restart + sample at T+0, T+30, T+60 ----------------------
 echo "[diag] === STAGE 4: restart + sample ==="

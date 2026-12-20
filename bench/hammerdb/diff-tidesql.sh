@@ -27,7 +27,7 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="$BENCH/results/tidesql-diff-$TS"; mkdir -p "$OUT"
 NET="tdqnet-$$"; DB="tdq-db-$$"; CLI="tdq-cli-$$"
 
-cleanup(){ docker rm -f "$DB" "$CLI" >/dev/null 2>&1 || true
+cleanup(){ docker rm -fv "$DB" "$CLI" >/dev/null 2>&1 || true
            docker network rm "$NET" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
